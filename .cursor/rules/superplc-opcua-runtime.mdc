@@ -1,0 +1,21 @@
+---
+description: SuperPLC OPC UA runtime safety and operating rules
+alwaysApply: true
+---
+
+# SuperPLC OPC UA runtime
+
+1. Use OPC UA for live values. Do not claim that TIA Portal Openness provides runtime
+   watch values, modify operations, or force activation.
+2. Default to secure endpoints. Reject `SecurityPolicy=None` unless the user explicitly
+   selects `allow_insecure=true` for an isolated commissioning test.
+3. Preview the server certificate and trust only its exact SHA-256 fingerprint.
+4. Never pass or log a plaintext password. Use `password_env`.
+5. Treat a value as usable process data only when its OPC UA status is `Good`.
+6. Prefer subscriptions for repeated observations and poll their bounded event queue.
+7. Writes are disabled by default. A NodeId must be in the connection `write_allowlist`.
+8. Run `superplc_opcua_write_preview` before apply. Apply only after explicit user
+   confirmation with `confirmation="WRITE_OPCUA_VALUE"`.
+9. Write tokens are short-lived and single-use. Never replay or bypass them.
+10. Never silently fall back to PLC Web API, native S7 communication, or an insecure
+    endpoint when OPC UA fails.

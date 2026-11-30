@@ -1,0 +1,93 @@
+---
+description: SuperPLC MCP-only workflow — TIA connection + VCI workspace sync
+alwaysApply: true
+---
+
+# SuperPLC Core Workflow
+
+SuperPLC 是纯 MCP 服务（无 UI、无调试模式）。PLC 编辑在**项目侧 VCI 工作区**（博图工作区）完成。
+
+## MCP 工具稳定性
+
+- 现有 MCP 工具名称、schema 和能力保持兼容；治理项目脚本不等于删减或复制 MCP 工具。
+- TIA/VCI/HMI 工程操作优先使用现有 MCP。纯本地 XML/PDF/文本变换才进入项目平台共享库。
+- 禁止为单个工位复制 MCP 调用脚本；工位差异写入项目 YAML/manifest。
+
+## 工作区（唯一概念）
+
+- 博图 VCI 工作区 → 映射到项目目录（如 DEMO01 根目录，含 `PLC/`）
+- **不在** SuperPLC 路径下存放工作区
+- 配置：`project/vci.yaml` 中的绝对 `local_path`
+
+## MCP 工具概览
+
+| 类别 | 工具 |
+|------|------|
+| 状态 | `superplc_status` |
+| 连接 | `superplc_scan_processes`, `superplc_connect` |
+| 工程 | `superplc_clone_project`, `superplc_open_project`, `superplc_close_project` |
+| 硬件 | `superplc_hw_*`（list/catalog/create/set/plug/delete/…） |
+| 检视 | `superplc_project_tree`, `superplc_read_block`, `superplc_read_tag_table`, `superplc_read_hmi` |
+| VCI | `superplc_vci_status`, `superplc_ensure_vci_workspace`, `superplc_vci_pull`, `superplc_vci_push`, `superplc_vci_push_workspace_all` |
+| PLC 构建 | `superplc_compile` |
+| **Classic HMI** | `superplc_hmi_*`（connect/tags/screens/templates/text_lists/compile/alarms） |
+
+- VCI 工具必须传 `local_path`（绝对路径）。
+- **会话闸门**：`superplc-mcp-session.mdc`（attach、单会话、与 Openness 脚本互斥）。
+- **HMI 工具明细**：`skills/superplc-hmi-mcp/SKILL.md`。
+
+## Agent 新建 `.py` 前
+
+必须先执行 Grep/Glob，至少覆盖当前项目和平台工具目录：
+
+```powershell
+rg --files "<ProjectRoot>/05_build/tools" "<PLC_TOOLS_DIR>"
+rg -n -i "<能力关键词>" "<ProjectRoot>/05_build/tools" "<PLC_TOOLS_DIR>"
+```
+
+选择顺序：现有 MCP → 平台固定工具/共享库 → 参数化近似脚本 → 新增共享实现。默认禁止新建 `opXX_*.py`、硬编码 PID/项目绝对路径，以及项目脚本直接导入 `TiaManager` 或调用私有成员。
+
+新增或修改项目 Python 后，运行 `py <PLC_TOOLS_DIR>/plc_tool.py tool-audit --project-root <ProjectRoot> --strict`。历史例外只能写入 `project/tool_exceptions.yaml`，并包含原因和到期日。
+
+| 常见意图 | 固定入口 |
+|----------|----------|
+| VCI 指定路径 push | `superplc_vci_push_workspace_all(relative_paths=[...], dry_run=true)` |
+| VCI 单 mapping push | `superplc_vci_push(relative_workspace_path=..., dry_run=true)` |
+| HMI 文本应用 | `superplc_hmi_write_text_list(import_after_write=false)` 预览后再导入 |
+| VCI 就绪检查 | `<PLC_TOOLS_DIR>/verify_vci_ready.py` |
+| IO 表检查 | `<PLC_TOOLS_DIR>/validate_io_table.py` |
+| IO XML patch | `<PLC_TOOLS_DIR>/plc_tool.py io-xml-patch` |
+| HMI IO 文本生成 | `<PLC_TOOLS_DIR>/plc_tool.py hmi-text-build` → 现有 `superplc_hmi_write_text_list` |
+| HMI 离散报警 ID 文本 | `superplc_hmi_sync_alarms_from_plc(discrete_alarm_texts=..., dry_run=true)`；应用需 `PATCH_HMI_DISCRETE_ALARM_TEXTS` |
+| 图纸 dump/scan | `<PLC_TOOLS_DIR>/plc_tool.py schematic-scan` |
+| 图纸 IO 提取/交叉匹配 | `<PLC_TOOLS_DIR>/plc_tool.py schematic-io` |
+| 项目脚本复用审计 | `<PLC_TOOLS_DIR>/plc_tool.py tool-audit --strict` |
+
+## Construct 硬件流程（P0）
+
+1. `superplc_clone_project` — 复制模板 `.apXX` 到 `03_tia/`
+2. `superplc_open_project` — Openness 打开（无需博图 UI 预开工程）
+3. `superplc_hw_list` — 导出硬件 JSON 基线
+4. `superplc_hw_catalog_search` → `superplc_hw_create_device` / `superplc_hw_set_attributes`
+5. `superplc_compile`
+
+## 标准调试/编程流程
+
+1. `superplc_status` — 确认是否已连接
+2. 未连接 → `superplc_scan_processes` → `superplc_connect`
+3. `superplc_ensure_vci_workspace` — 绑定 VCI 到 `project/vci.yaml` 的 `local_path`
+4. `superplc_vci_pull` — 博图 → 本地 `PLC/`
+5. 在 Cursor 中离线编辑 `PLC/`（`tia-plc-offline-editor` skill）
+6. `superplc_vci_push`（`dry_run=true` 先预检）→ 用户确认后 `dry_run=false`
+7. `superplc_compile` — 编译验证
+
+## 连接边界
+
+- 已连接时默认禁止 `scan`/`connect` 切换项目；需 `force=true` 且用户确认
+- `local_path` 必须与当前工作的项目一致
+- 无 Observe/Direct Patch/Mirror Batch 等模式；写入仅通过 `vci_push`
+
+## 安全
+
+- `vci_push` 默认 `dry_run=true`
+- 非 dry-run 的 push/compile 需用户明确确认

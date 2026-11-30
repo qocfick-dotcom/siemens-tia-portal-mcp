@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "superplc": {
+      "command": "C:\\path\\to\\superplc-mcp\\env\\Scripts\\python.exe",
+      "args": ["-m", "src.mcp_main", "--stdio"],
+      "cwd": "C:\\path\\to\\superplc-mcp",
+      "env": {
+        "PYTHONPATH": "C:\\path\\to\\superplc-mcp",
+        "SUPERPLC_APP_ROOT": "C:\\path\\to\\superplc-mcp"
+      }
+    }
+  }
+}

@@ -1,0 +1,13 @@
+# runtime / local
+env/
+__pycache__/
+*.pyc
+logs/
+tmp/
+_tia_cache/
+hmi_text_list_cache/
+05_build/
+*.bak*
+# Siemens-licensed material: copy from your own TIA Portal installation, never commit
+schema/PublicAPI/
+docs/openness.pdf

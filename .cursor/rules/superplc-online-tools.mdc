@@ -1,0 +1,45 @@
+---
+description: SuperPLC Openness online engineering safety gates
+alwaysApply: true
+---
+
+# SuperPLC online tools
+
+1. Attach to the already open TIA project first. Do not call `open_project` unnecessarily.
+2. Enumerate `superplc_online_configuration` before selecting a PC/target interface.
+3. Use `superplc_online_status` before and after online connect/disconnect.
+4. `superplc_online_compare_software` requires an Online PLC connection.
+5. Watch/force table import is offline project editing only and defaults to `dry_run=true`.
+   It does not monitor, modify, or activate forces.
+6. Run `superplc_download_preview` before any download. Apply only after explicit user
+   confirmation and pass `confirmation="DOWNLOAD_TO_PLC"`.
+7. Run `superplc_upload_preview` before station upload. Apply only after explicit user
+   confirmation and pass `confirmation="UPLOAD_STATION_TO_PROJECT"`.
+8. Never run online write tools in parallel with another Openness script attached to the
+   same TIA PID.
+9. Unknown Siemens download/upload callbacks fail closed. Do not weaken this gate.
+10. Openness has no public runtime API for live values, modify, force activation, program
+    status/power flow, breakpoints, or single-step debugging.
+11. Distinguish the TIA/Openness project session from the PLC `OnlineProvider.State`.
+    The MCP may remain attached to the open TIA project while the PLC is online.
+12. Before any offline engineering mutation, call `superplc_online_status`. Require
+    `OnlineState.Offline` before changing PLC program blocks, PLC types, tag tables,
+    hardware configuration, device attributes, modules, addresses, or VCI mappings, and
+    before any non-dry-run VCI push/import/sync operation.
+13. Treat `Connecting`, `Online`, `Disconnecting`, `Incompatible`, `NotReachable`, and
+    `Protected` as not safe for offline engineering writes. Do not infer Offline from a
+    failed status query.
+14. While the PLC is not Offline, allow only read-only project inspection, online
+    configuration/status, compare, diagnostics, S7/OPC UA runtime reads, and an explicit
+    preview/confirmed download or upload workflow.
+15. `superplc_online_disconnect` changes the Openness engineering connection state; it
+    does not stop the PLC. After disconnect, re-read `superplc_online_status` and require
+    Offline before an engineering mutation.
+- All callback-based Openness calls, especially `DownloadProvider.Download`,
+  must run on the MCP's single CLR STA thread. Do not replace it with a normal
+  Python `ThreadPoolExecutor`; Siemens requires STA for delegate delivery.
+- Verify reachability Online if needed, then call `superplc_online_disconnect`
+  before `superplc_download_apply`. TIA V18 rejects downloads while the
+  `OnlineProvider` remains Online.
+- Do not call `Create(address)` on a DeviceItem-backed read-only Addresses
+  collection. Prefer the projected PN/IE subnet address.

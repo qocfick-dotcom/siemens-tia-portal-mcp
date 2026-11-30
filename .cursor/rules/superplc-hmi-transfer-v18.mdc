@@ -1,0 +1,24 @@
+---
+description: Safety gate for TIA Portal V18 Classic KTP900 HMI transfer
+alwaysApply: true
+---
+
+# HMI transfer V18 gate
+
+- Attach to the already open TIA Portal V18 project and explicitly connect the
+  intended Classic HMI before transfer operations.
+- This test profile supports Basic/Comfort devices identified as KTP900,
+  Ethernet transport, and software-only transfer.
+- Never enable OS update, factory reset, Unified transfer, or a different panel
+  family through this profile.
+- Run `superplc_hmi_transfer_capabilities`, then
+  `superplc_hmi_transfer_preview`; review device identity, target IPv4 address,
+  compile result, blockers, and helper hash.
+- Apply only the exact short-lived preview token and require the literal
+  confirmation `TRANSFER_TO_KTP900`.
+- Actual transfer is unavailable unless `SUPERPLC_HMI_TRANSFER_HELPER` points
+  to a validated executable. Do not bypass this fail-closed boundary.
+- Do not run another project-side Openness script against the same TIA PID
+  while the MCP transfer workflow is active.
+- Poll `superplc_hmi_transfer_status`; cancellation requires the literal
+  `CANCEL_HMI_TRANSFER`.

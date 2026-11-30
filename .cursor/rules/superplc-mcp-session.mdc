@@ -1,0 +1,66 @@
+---
+description: SuperPLC MCP 连接与会话硬闸门 — attach、单会话、Save、与 Openness 脚本互斥
+alwaysApply: true
+---
+
+# SuperPLC MCP 会话闸门
+
+与项目侧 `tia-vci-twin-path-gate.mdc`、`tia-hmi-classic-debug-gate.mdc` 配合。  
+**HMI 工具明细** → `skills/superplc-hmi-mcp/SKILL.md`。
+
+## 1. 连接顺序
+
+```
+superplc_status
+  → 已连接且同工程 → 继续
+  → 未连接 → superplc_scan_processes
+  → superplc_connect(target_pid | selection_index | project_name)
+  → 需 HMI → superplc_hmi_connect(device_name)
+```
+
+| 规则 | 说明 |
+|------|------|
+| **attach 优先** | 博图已开工程时传 `target_pid` 或 `project_name` 子串匹配；**禁止**无谓 `open_project` |
+| `force=true` | 仅切换工程或强制重连时用；同工程默认跳过 |
+| `open_project` | 无 UI 预开时用；**owned portal 退出前须 Save**（HMI/标签会丢） |
+| 单 TIA 单会话 | 同一 PID 上 **禁止** MCP 与项目侧 `TiaManager()` 脚本并行 |
+
+## 2. 与 Openness 脚本分工
+
+| 场景 | 推荐 |
+|------|------|
+| 状态查询、单块 read、VCI pull/push、compile | **MCP** |
+| Classic HMI 画面 Delete+Import、批量 tag XML Import | 先查现有 HMI MCP；MCP 确有缺口时复用已验证脚本并上收平台共享工具，禁止按工位复制 |
+| 硬件组态批量 | MCP `hw_*` 或 `construct_step2`；**勿与 MCP 并行** |
+
+脚本运行期间 Agent **不得**调用会写工程的 MCP 工具（`vci_push`、`hmi_import_*`、`hw_set_*` 等）。
+
+## 3. VCI MCP
+
+- `local_path` = 项目 **`vci.yaml` 的 workspace 根**（如 `…/DEMO00_TIA/.workspace`），非 Cursor 项目根。
+- 必须显式 `workspace_name`（如 `DEMO00_VCI`）。
+- `vci_push` 默认 `dry_run=true`；非 dry-run 须用户确认。
+- 全量或指定路径 push：优先 `superplc_vci_push_workspace_all`；用 `relative_paths` 限定范围。单 mapping 用 `superplc_vci_push(relative_workspace_path=...)`。
+
+## 4. 常见错误
+
+| 返回/异常 | 对策 |
+|-----------|------|
+| `EngineeringObjectDisposedException` | 停脚本或停 MCP 写操作；attach 同 PID 重连 |
+| `already connected` | 正常；勿 force 除非换工程 |
+| `HMI 连接异常` + disposed | 上一步未 Save 或双连接；重启 TIA 或单会话重跑 |
+| `compare status of equal`（push） | 视为成功 |
+| HMI `name not unique`（Import） | MCP `import_screen(override=true)` **不够**；用脚本 Delete 后 Import |
+
+## 5. Agent 调用 MCP 前
+
+1. 读 `mcps/user-superplc/tools/<tool>.json` schema（Cursor 侧描述器）。
+2. 读本仓库 `skills/superplc-hmi-mcp/SKILL.md`（HMI 类工具）。
+3. 写操作前确认无同 PID Openness 脚本在跑。
+
+## 6. Agent 新建脚本前
+
+1. `rg --files <ProjectRoot>/05_build/tools <PLC_TOOLS_DIR>`。
+2. `rg -n -i <能力关键词> <ProjectRoot>/05_build/tools <PLC_TOOLS_DIR>`。
+3. 先判断现有 MCP 是否覆盖；再判断是否只需 YAML 参数。
+4. 不得新建工位前缀入口、硬编码 PID/项目绝对路径，或直接调用 `TiaManager` 私有成员。

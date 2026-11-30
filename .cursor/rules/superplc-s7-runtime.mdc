@@ -1,0 +1,24 @@
+---
+description: SuperPLC default S7 runtime safety and operating rules
+alwaysApply: true
+---
+
+# SuperPLC S7 runtime
+
+1. Use `superplc_s7_*` as the default live-value transport for I/Q/M and standard,
+   non-optimized DB addresses. Keep OPC UA available; never silently fall back.
+2. Treat classic S7 PUT/GET as unencrypted. Use it only on an isolated engineering
+   network and never through the public Internet.
+3. Probe TCP/102 and identify the exact PLC address/rack/slot before a persistent
+   connection.
+4. Reject optimized DB access and unknown offsets. Never guess a DB member address.
+5. Prefer `read_many` and bounded watches over one request per variable. Do not exceed
+   the configured polling and target limits.
+6. Treat Bad quality or a transport error as invalid data.
+7. S7 connections are read-only unless an exact write allowlist is supplied.
+8. Input writes are always blocked. Output writes require an explicit per-entry
+   `allow_output_write=true`.
+9. Run `superplc_s7_write_preview` before apply. Apply only after explicit confirmation
+   with `confirmation="WRITE_S7_VALUE"`.
+10. Write tokens are short-lived, single-use, compare-and-set, and must be verified by
+    read-back. Never replay or bypass them.

@@ -1,0 +1,22 @@
+---
+description: Require PLC Offline state before SuperPLC engineering mutations
+alwaysApply: true
+---
+
+# PLC Online/Offline Engineering Gate
+
+1. TIA/Openness project attachment and PLC `OnlineProvider.State` are separate states.
+   The MCP may remain attached to TIA while the PLC is online.
+2. Immediately before changing PLC program blocks, PLC types, tag tables, hardware,
+   device attributes, modules, addresses, VCI mappings, or before a non-dry-run import,
+   sync, or VCI push, call `superplc_online_status`.
+3. Require the exact PLC state `Offline`. `Connecting`, `Online`, `Disconnecting`,
+   `Incompatible`, `NotReachable`, `Protected`, unknown state, and a failed status query
+   all block the engineering mutation.
+4. While the PLC is not Offline, permit only read-only project inspection, online
+   configuration/status, compare, diagnostics, S7/OPC UA runtime reads, and separately
+   previewed and confirmed download/upload workflows.
+5. `superplc_online_disconnect` disconnects the Openness engineering connection; it does
+   not stop the PLC. Re-read status and require Offline before mutation.
+6. A dry-run may analyze a proposed change while online only when it cannot mutate TIA,
+   VCI mappings, local source-of-truth files, or the PLC.
