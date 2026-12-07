@@ -1,6 +1,12 @@
-# SuperPLC MCP Server
+# SuperPLC — Siemens TIA Portal MCP
 
-TIA Portal Openness MCP 工具，供 Cursor 通过 stdio 调用。
+**西门子博图 PLC、硬件与 HMI 工程自动化工具**
+
+MCP server for Siemens TIA Portal: PLC programming, hardware configuration, VCI synchronization and HMI engineering via Openness.
+
+TIA Portal Openness MCP 工具，供支持 MCP 的客户端通过 stdio 调用。
+
+仓库：[siemens-tia-portal-mcp](https://github.com/qocfick-dotcom/siemens-tia-portal-mcp)（原名 `superplc-mcp`）。工具品牌为 SuperPLC；`superplc` MCP 配置、工具前缀和 Python 入口沿用原名称，已有安装无需因仓库改名而重新配置。
 
 ## 目录说明（MCP 运行必需 vs 可选）
 
@@ -51,12 +57,12 @@ TIA V20 优先使用 `Workspace.MappedObjects`、`MappedObject.GetStatus()` 和
 {
   "mcpServers": {
     "superplc": {
-      "command": "C:\\path\\to\\superplc-mcp\\env\\Scripts\\python.exe",
+      "command": "C:\\path\\to\\siemens-tia-portal-mcp\\env\\Scripts\\python.exe",
       "args": ["-m", "src.mcp_main", "--stdio"],
-      "cwd": "C:\\path\\to\\superplc-mcp",
+      "cwd": "C:\\path\\to\\siemens-tia-portal-mcp",
       "env": {
-        "PYTHONPATH": "C:\\path\\to\\superplc-mcp",
-        "SUPERPLC_APP_ROOT": "C:\\path\\to\\superplc-mcp"
+        "PYTHONPATH": "C:\\path\\to\\siemens-tia-portal-mcp",
+        "SUPERPLC_APP_ROOT": "C:\\path\\to\\siemens-tia-portal-mcp"
       }
     }
   }
@@ -66,7 +72,7 @@ TIA V20 优先使用 `Workspace.MappedObjects`、`MappedObject.GetStatus()` 和
 ## 自检
 
 ```powershell
-cd C:\path\to\superplc-mcp
+cd C:\path\to\siemens-tia-portal-mcp
 $env:PYTHONPATH = (Get-Location).Path
 $env:SUPERPLC_APP_ROOT = (Get-Location).Path
 .\env\Scripts\python.exe -m src.mcp_main --inspect
@@ -77,7 +83,7 @@ $env:SUPERPLC_APP_ROOT = (Get-Location).Path
 ## 重建虚拟环境（可选）
 
 ```powershell
-cd C:\path\to\superplc-mcp
+cd C:\path\to\siemens-tia-portal-mcp
 py -3.14 -m venv env
 .\env\Scripts\pip install -r requirements.txt
 ```
@@ -98,3 +104,8 @@ py -3.14 -m venv env
 ## 许可证
 
 MIT，见 [LICENSE](LICENSE)。Siemens、TIA Portal、SIMATIC 是 Siemens AG 的商标；本项目与 Siemens 无关联。
+
+## 相关工程工具
+
+- [SuperEBPro — Weintek EasyBuilder Pro MCP](https://github.com/qocfick-dotcom/weintek-easybuilder-mcp)：威纶通 HMI 工程生成、界面改版、JS 接入与离线验证。
+- [QElectroTech MCP](https://github.com/qocfick-dotcom/qelectrotech-mcp)：电气原理图建模、布局审查、跨页关联与 PDF 导出。
