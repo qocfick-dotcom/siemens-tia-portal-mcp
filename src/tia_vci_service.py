@@ -2206,6 +2206,23 @@ class TiaVciService:
             self._write_json(report_path, result)
         return result
 
+    def _planned_mappings(self, collection, local, paths, batch):
+        if (tuple(paths)!=batch["paths"] or len(paths)!=len(batch["links"])
+                or int(collection.Count)!=batch["count"]):
+            raise ValueError("VCI selection changed before synchronization")
+        result=[]
+        for path,(mapping, block) in zip(paths,batch["links"]):
+            if block is None or not collection.Contains(mapping):
+                raise ValueError("VCI mapping disappeared")
+            linked=self._get_first_attr(mapping, ["EngineeringObject","LinkedProjectObject"])
+            if linked is None or (linked!=block and not linked.Equals(block)):
+                raise ValueError("VCI mapping target changed")
+            actual=self._mapping_path_relative_to_root(local,self._relative_workspace_path(mapping))
+            if actual!=self._mapping_path_relative_to_root(local,path):
+                raise ValueError("VCI mapping path changed")
+            result.append(mapping)
+        return result
+
     def push_workspace_all(
         self,
         workspace_name: Optional[str] = None,
@@ -2218,6 +2235,7 @@ class TiaVciService:
         save_project: bool = True,
         auto_detect: bool = False,
         _in_transaction: bool = False,
+        _batch=None,
     ) -> Dict[str, Any]:
         """Preflight and incrementally push all selected VCI mappings.
 
@@ -2276,15 +2294,32 @@ class TiaVciService:
             if workspace is None:
                 continue
             mc = self._workspace_sync_collection(workspace)
-            selected, skipped_filtered, selection = self._select_live(mc, resolved_path, relative_paths, rel_filter)
+            # Always reacquire the workspace at the bound root. During the
+            # exclusive step recheck each live link. A changed handle aborts
+            # the transaction, never substitutes another mapping.
+            if _batch and not dry_run and _in_transaction:
+                selected = self._planned_mappings(mc, resolved_path, relative_paths, _batch)
+                skipped_filtered = _batch["count"] - len(selected)
+                selection = "indexed_find"
+                _batch["reused"] = True
+            else:
+                selected, skipped_filtered, selection = self._select_live(mc, resolved_path, relative_paths, rel_filter)
+                if (_batch is not None and dry_run and _in_transaction and selection=="indexed_find"
+                        and callable(getattr(mc,"Contains",None))):
+                    _batch.update(count=int(mc.Count), paths=tuple(relative_paths), links=[
+                        (m, self._get_first_attr(m, ["EngineeringObject","LinkedProjectObject"])) for m in selected])
             lookup_ms = round((time.monotonic() - started_lookup) * 1000)
 
             for index, mapping in enumerate(selected, start=1):
+                if failed and _in_transaction and not dry_run:
+                    break
                 item_started = time.monotonic()
                 try:
                     rel = self._mapping_path_relative_to_root(
                         resolved_path, self._relative_workspace_path(mapping)
                     )
+                    if _batch and not dry_run and rel != self._mapping_path_relative_to_root(resolved_path,relative_paths[index-1]):
+                        raise ValueError("VCI mapping moved before synchronization")
                     preflight = self._mapping_preflight(mapping, resolved_path)
                 except Exception as exc:
                     failed += 1

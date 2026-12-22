@@ -1023,6 +1023,7 @@ class TiaEngineeringExtService:
         force: bool = False,
         auto_detect: bool = False,
         expected_digest: str = "",
+        require_all_changed: bool = False,
     ) -> Dict[str, Any]:
         """Plan and synchronize the named files in one call, then compile, save and verify."""
         from src.vci_dirty_tracker import DirtyTracker
@@ -1030,7 +1031,7 @@ class TiaEngineeringExtService:
         root = Path(local_path)
         if not workspace_name.strip() or not root.is_absolute():
             raise ValueError("Need a workspace name and absolute workspace root")
-        if any(type(flag) is not bool for flag in (dry_run, compile, backup, use_transaction, force, auto_detect)):
+        if any(type(flag) is not bool for flag in (dry_run, compile, backup, use_transaction, force, auto_detect, require_all_changed)):
             raise ValueError("Expected boolean sync options")
         if relative_paths is not None and (not isinstance(relative_paths, list)
                 or any(not isinstance(p, str) or not p.strip() for p in relative_paths)):
@@ -1131,7 +1132,12 @@ class TiaEngineeringExtService:
             )
             return report
         phase("compare_plan")
+        # This object lives only within this STA call. It holds live lookup
+        # identities, never a prior comparison, permission or file content.
+        batch = {} if not dry_run and not force and use_transaction else None
+        internal = {"_batch":batch} if batch is not None and hasattr(self._vci,"_planned_mappings") else {}
         plan = self._vci.push_workspace_all(
+            **internal,
             workspace_name=workspace_name,
             local_path=str(root),
             dry_run=True,
@@ -1172,6 +1178,8 @@ class TiaEngineeringExtService:
         if not force and all(row["status"] == "up_to_date" for row in plan["items"]):
             phase(None)
             return dict(report, status="nothing_to_push", changed=0)
+        if require_all_changed and any(r["status"] != "would_push" for r in plan["items"]):
+            return dict(report,status="preflight_failed",error="Selection changed during preparation")
         if backup:
             phase("backup")
             report["backup_dir"] = self._backup(root, paths)
@@ -1187,6 +1195,7 @@ class TiaEngineeringExtService:
                 if snapshot() != baseline:
                     return dict(report, status="preflight_failed", error="workspace changed before push")
                 push = self._vci.push_workspace_all(
+                    **internal,
                     workspace_name=workspace_name,
                     local_path=str(root),
                     dry_run=False,
@@ -1197,6 +1206,8 @@ class TiaEngineeringExtService:
                     _in_transaction=True,
                 )
                 push_ok = push.get("status") == "pushed" and complete(push, {"pushed", "up_to_date"})
+                if require_all_changed and not all(row.get("status")=="pushed" for row in push.get("items", [])):
+                    push_ok=False
                 if snapshot() != baseline:
                     push_ok = False
                     report["workspace_changed"] = True
@@ -1207,6 +1218,10 @@ class TiaEngineeringExtService:
         except Exception as exc:
             report.update({"status": "changed_unverified", "error": f"Transaction outcome unknown: {exc}"})
             return report
+        if batch is not None:
+            report["mapping_reused"] = bool(batch.get("reused"))
+        steps["synchronize"] = sum((row.get("synchronize_ms") or 0) for row in push.get("items",[]))
+        steps["readback"] = sum((row.get("readback_ms") or 0) for row in push.get("items",[]))
         report["push"] = {
             k: push.get(k) for k in ("status", "pushed", "failed", "skipped_equal", "selection", "lookup_ms") if k in push
         }

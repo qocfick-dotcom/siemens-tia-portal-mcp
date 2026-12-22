@@ -84,7 +84,7 @@ class SharedSession:
     def health(self):
         # Only immutable snapshots here. This path must work while Openness is blocked.
         return {"pid": os.getpid(), "instance": self.instance, "target": self.target, "generation": self.epoch,
-                "last_event": self.last_event, "last_change": self.last_change,
+                "runtime_active": sorted(self.runtime_active), "last_event": self.last_event, "last_change": self.last_change,
                 "recovery_required": self.recovery, "last_reset": self.last_reset,
                 "handover": self.handover.state}
 
@@ -190,6 +190,23 @@ class SharedSession:
         elif name.endswith(("_read", "_read_many", "_poll", "_write_preview", "_write_apply", "_disconnect")) and client not in binding:
             return failure("SESSION.TARGET_CHANGED", f"Verify superplc_{scope}_status before controlling this connection.")
 
+        if name == "superplc_change_transaction" and "expected_target" in args:
+            # Bind exactly the input that the client validated, before advancing
+            # the shared generation. The tools layer still enforces Offline.
+            expected = dict(instance=self.instance, generation=self.epoch,
+                            **{k:(self.target or {}).get(k) for k in ("pid","project","plc")})
+            target = args["expected_target"]
+            if (not changing or not self.target or not expected["plc"] or not expected["project"]
+                    or target != expected or type(target.get("generation")) is not int
+                    or type(target.get("pid")) is not int or self.runtime_active):
+                return failure("SESSION.TARGET_CHANGED","Offline transaction target or session changed")
+            if (not args.get("expected_digest") or not args.get("relative_paths") or args.get("force")
+                    or args.get("auto_detect") or not args.get("compile", True)
+                    or not args.get("use_transaction", True)):
+                return failure("SESSION.INVALID_PLAN","Expected an exact, content-bound normal sync")
+            args = dict(args)
+            args.pop("expected_target")
+            args["require_all_changed"] = True
         if name == "superplc_compile" and "warmup_for" in args:
             denied = self._check_warmup(args["warmup_for"])
             if denied:

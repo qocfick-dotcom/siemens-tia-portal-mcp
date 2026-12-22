@@ -16,7 +16,7 @@ from src.mcp.protocol import SuperPLCProtocol
 
 
 MCP_SERVER_NAME = "superplc_mcp"
-MCP_SERVER_VERSION = "3.1.0"
+MCP_SERVER_VERSION = "3.1.1"
 
 
 def configure_stdio_encoding() -> None:

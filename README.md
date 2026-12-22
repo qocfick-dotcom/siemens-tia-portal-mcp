@@ -1,14 +1,35 @@
-# SuperPLC 3.1 · Siemens TIA Portal MCP
+# SuperPLC 3.1.1 · Siemens TIA Portal MCP
 
-通过 MCP 查询博途程序、定位变量写入者、同步 VCI 文件、编译保存工程，并通过 S7 或 OPC UA 核对运行值。适用于 Windows 上的 Codex、Cursor 等 MCP 客户端。
+**从“谁写了这个变量”到“这三处修改是否已经进了博途”，让 AI 直接拿到工程证据。**
 
-**3.1 的重点是减少一次工程修改需要的往返。** 已绑定工程、已有映射、已明确同步范围时，客户端只发一次事务请求。文件已一致时，直接返回 `nothing_to_push`。
+在 Windows 上把 TIA Portal 接入 Codex、Cursor 等 MCP 客户端。按实际项目查询块、读源码、追交叉引用，按授权范围同步 VCI、编译、保存并回比。也可通过 S7、OPC UA 读取运行值和质量。
 
-[3.1 优化](#本次更新) · [安装](#安装与升级) · [同步示例](#一次同步) · [Skydive FieldLink 读写测试](docs/FIELDLINK.md) · [运行与恢复](#后台与恢复)
+[下载 3.1.1](https://github.com/qocfick-dotcom/siemens-tia-portal-mcp/releases/tag/v3.1.1) · [安装与升级](#安装与升级) · [一次同步](#一次同步) · [联测与分段计时](docs/FIELDLINK.md) · [后台与恢复](#后台与恢复)
+
+## 一条手机消息，改三块程序，拿到三份回比结果
+
+> 给三个工位的自动程序各追加一行测试注释。只改这三行，一次写回博途并编译、保存、回比，不下载。告诉我总用时。
+
+在真实的 Windows 工程站和 TIA Portal V20 离线工程上，手机 QQ 把要求交给 [Skydive FieldLink](https://github.com/qocfick-dotcom/skydive-fieldlink)。FieldLink 核对目标和修改范围，SuperPLC 在同一工程会话里完成整批提交。**三块回比全部通过，从机器人收件到 QQ 接口回执用时 39.07 秒。**
+
+| 同一组三块，每块追加一行注释 | FieldLink 9.1.2 + SuperPLC 3.1.0 | FieldLink 9.2.1 + SuperPLC 3.1.1 |
+|---|---:|---:|
+| 整个任务，含理解与 QQ 回传 | 77.37 秒 | **39.07 秒** |
+| 本地校验完成至写回核验结束 | 69.92 秒 | **31.43 秒** |
+| 其中，博途原生同步 | 47.70 秒 | **12.57 秒** |
+| 其中，博途编译 | 8.30 秒 | 11.77 秒 |
+
+这次主要省在同步。编译反而多用了 3.47 秒。两端软件和工程冷热状态都有变化，每个组合各测一次，不能把差值全部归给某一个版本。[看第二组任务和恢复记录](docs/FIELDLINK.md#两组真机写回)
 
 ## 本次更新
 
-| 场景 | 3.1 的处理方式 |
+- **目标一致。** 已核实目标的客户端可带回 `expected_target` 和 `expected_digest`。共享服务在提交前检查实例、会话代次、进程、工程路径、PLC 及文件内容。目标换了，旧计划不能继续。
+- **范围一致。** 受保护的整批请求要求每个文件都待写入。若只有一部分已一致，停止并返回明细。普通同步保留原有的增量语义，整批一致仍返回 `nothing_to_push`。
+- **耗时可查。** 同一事务内复用已验证的 VCI 映射，回执给出 `mapping_reused` 和 `phase_ms`。可单看同步、回读、编译和保存，定位哪一步慢。
+
+### 常用能力
+
+| 场景 | 工作方式 |
 |---|---|
 | 在同一个工程连续查块 | `superplc_session` 首次绑定 PID、工程路径和 PLC。同客户端复用绑定，目标变化再核对。 |
 | 找到某个信号由谁写入 | `superplc_resolve` 查名称和目录，`superplc_inspect` 一次读多块。`superplc_xref` 递归查子级写入者，截断或枚举失败会标明。 |
@@ -55,7 +76,7 @@
 | “只改这行注释，同步到博途，不下载。” | 支持工程写回的客户端核对授权和文件范围，读取编译、保存和回比结果。保留独立审阅的客户端仍可走预演与执行两步。 |
 | “测试一次写入，确认读回值是否一致。” | 离线测试用内存 S7 区和本机 OPC UA 测试节点。分别核实旧值、预演、授权路径、写后读回和重复提交结果。 |
 
-本次通过 **170 项核心测试、6 项模拟 S7 测试、3 项本机 OPC UA 测试和 2 项公开版 FieldLink 兼容测试**。FieldLink 用例覆盖工程审阅与模拟 S7 读写。OPC UA 用例独立运行。未向实体 PLC 写值、下载程序或经真实手机发送指令。
+公开版离线复核通过 **174 项核心测试、6 项模拟 S7 测试、3 项本机 OPC UA 测试和 2 项 FieldLink R10 兼容测试**。后两项覆盖工程审阅和模拟写值。上方手机实测使用离线工程，模拟测试与真机计时分开记录。
 
 **[查看读写样例、复现命令与测试范围 →](docs/FIELDLINK.md)**
 
@@ -69,7 +90,7 @@ py -3.14 -m venv env
 .\env\Scripts\python.exe -m src.mcp_main --inspect
 ```
 
-自检应显示 `superplc_mcp` 和 `3.1.0`。MCP 握手提供 **137 个工具**。仓库原名 `superplc-mcp`，已有客户端可继续使用 `superplc` 和原 Python 入口。
+自检应显示 `superplc_mcp` 和 `3.1.1`。MCP 握手提供 **137 个工具**。仓库原名 `superplc-mcp`，已有客户端可继续使用 `superplc` 和原 Python 入口。
 
 访问工程需要已授权的 TIA Portal、Openness 和相应的 Windows 用户组权限。Siemens DLL、手册与 PublicAPI XSD 不随仓库分发。需要 LAD/FBD/GRAPH 分析时，从自己的 TIA 安装获取对应版本并放到 `schema/PublicAPI/`。`.cursor/` 中的技能与规则为可选示例，`<PLC_TOOLS_DIR>` 指项目方已有的工具目录。
 

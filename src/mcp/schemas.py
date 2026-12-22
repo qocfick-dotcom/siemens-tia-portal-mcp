@@ -2492,7 +2492,7 @@ CHANGE_TRANSACTION_TOOL = ToolSpec(
     description=(
         "Sync selected VCI files in one call. Pass workspace_name, absolute local_path, relative_paths "
         "and dry_run=false to apply directly. Checks Offline and conflicts internally. Unchanged files skip "
-        "push/compile/save. Omit dry_run for preview. The digest and legacy required_confirmation are for reviewed changes."
+        "push/compile/save. Optional dry_run=true returns a digest for reviewed changes."
     ),
     input_schema={
         "type": "object",
@@ -2503,7 +2503,13 @@ CHANGE_TRANSACTION_TOOL = ToolSpec(
             "auto_detect": {"type": "boolean", "default": False, "description": "Use the files changed since the local baseline instead of relative_paths."},
             "dry_run": {"type": "boolean", "default": True},
             "confirmation": {"type": "string", "description": "APPLY_CHANGE_TRANSACTION only for implicit scope, force, or disabling transaction/compile."},
-            "expected_digest": {"type": "string", "description": "For explicit review only, exact digest returned by preview."},
+            "expected_digest": {"type": "string", "description": "Exact digest of the selected input files and options, as in the transaction preview."},
+            "expected_target": {
+                "type":"object","description":"Optional guarded one-shot apply. Requires the shared broker target, generation and expected_digest. All paths must be changed.",
+                "properties":{"instance":{"type":"string"},"generation":{"type":"integer"},
+                              "pid":{"type":"integer"},"project":{"type":"string"},"plc":{"type":"string"}},
+                "required":["instance","generation","pid","project","plc"],"additionalProperties":False},
+            "require_all_changed":{"type":"boolean","default":False,"description":"Prevent a partial selection when some files already match."},
             "compile": {"type": "boolean", "default": True},
             "backup": {"type": "boolean", "default": False, "description":"Also copy the incoming local files."},
             "use_transaction": {"type": "boolean", "default": True},

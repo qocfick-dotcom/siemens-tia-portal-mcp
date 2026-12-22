@@ -1,10 +1,38 @@
-# 用 Skydive FieldLink 验证 SuperPLC 3.1 的读写
+# 用 Skydive FieldLink 验证 SuperPLC 3.1.1 的读写
 
 现场说“这个信号为什么没变”，可能需要查三个不同的结果。程序里谁写它，运行时读到什么值，以及一次授权修改有没有真正生效。FieldLink 把请求和工作站上下文关联起来，SuperPLC 提供程序、数值和工程变更的结果。
 
-[FieldLink 仓库](https://github.com/qocfick-dotcom/skydive-fieldlink) · [本次验证的 FieldLink 版本](https://github.com/qocfick-dotcom/skydive-fieldlink/tree/0ce8f75ed641e59df0f2a1aed641a9b18163ebf5) · [SuperPLC 安装](../README.md#安装与升级)
+[FieldLink 仓库](https://github.com/qocfick-dotcom/skydive-fieldlink) · [离线兼容测试使用的 R10](https://github.com/qocfick-dotcom/skydive-fieldlink/tree/v10.0.0) · [SuperPLC 安装](../README.md#安装与升级)
 
-## 先看一组读写结果
+## 两组真机写回
+
+实测使用手机 QQ、工程电脑、常驻服务和 TIA Portal V20 离线工程。操作仅限测试注释。对照组使用 FieldLink 9.1.2 与 SuperPLC 3.1.0，后两列使用 FieldLink 9.2.1 与 SuperPLC 3.1.1。R10 的公开代码兼容测试另列在下方。
+
+| 阶段，单位为秒 | 三个自动程序，旧版本 | 相同三个自动程序，新版本 | 另三个初始化程序，新版本 |
+|---|---:|---:|---:|
+| 收件到本地校验结束 | 6.534 | 6.821 | 9.870 |
+| 博途写回与核验 | 69.920 | 31.433 | 10.033 |
+| 结束处理和 QQ 接口回执 | 0.916 | 0.812 | 0.867 |
+| **收件至回执，按首尾时间戳** | **77.374** | **39.071** | **20.773** |
+| 写回中的推送 | 55.456 | 14.547 | 4.008 |
+| 推送中的原生同步 | 47.701 | 12.574 | 2.515 |
+| 写回中的编译 | 8.296 | 11.766 | 1.705 |
+| 写回中的保存 | — | 0.516 | 0.182 |
+| 写回中的回比 | — | 1.915 | 1.580 |
+
+整单从机器人收件计到 QQ 接口回执，手机实际亮屏时间未测。首尾时间含阶段切换开销。表中下五行有包含关系，破折号代表未列出该分项。推送阶段的 `phase_ms.synchronize` 和 `phase_ms.readback` 已包括在 `push` 内。
+
+同组三块的整单用时减少约 49.5%，写回与核验减少约 55.0%。第二组按工位简写确定三个初始化块，旧流程在写入前停止，因此没有可比的旧耗时。新流程两组三块均编译、保存、回比通过，未追加 QQ 确认。最后用独立事务恢复六块，耗时 14.64 秒，六块原文核对一致，编译零错误、零警告。恢复按文本核实，其中两份本地文件编码已规范化。没有下载、设备动作或在线写值。
+
+每种情况各一次。两端版本、博途重开和缓存状态均会影响结果。请在相同设备、工程与冷热条件下重复测量后再做容量规划。
+
+### 客户端怎样安全复用已有结果
+
+已有绑定时，受保护请求在 `superplc_change_transaction` 的普通参数上带回 `expected_target`（`instance`、`generation`、`pid`、`project`、`plc`）和 `expected_digest`。使用本次核验过的快照和内容摘要。没有可用摘要时可先预演取得 `digest`。共享服务要求明确相对路径、正式提交、事务和编译均开启，禁止强制覆盖和自动扩选。服务内部设置 `require_all_changed=true`，防止选中的文件只有一部分进入本次写入。
+
+换工程、换会话、出现运行时连接或内容变化时停止核对。检查 `changed`、每个文件结果、编译、保存与 `post_compare.verified`。超时先查原事件。[四项针对性测试](../tests/test_batch311.py)覆盖摘要、映射和会话变化。
+
+## 公开版离线与模拟验证
 
 | 测试 | 观察到的结果 | 用到的环境 |
 |---|---|---|
@@ -41,7 +69,7 @@
 
 - **直接调用 SuperPLC** 时，对已有映射传明确的 `relative_paths` 和 `dry_run=false`。无变化时结束，有变化时检查 `changed`、`compile.error_count`、`save.ok` 和 `post_compare.verified`。
 - **由 FieldLink 审阅** 时，按客户端流程保留预演。3.1 在 `dry_run_ok` 中继续返回 `required_confirmation`，供老客户端原样带回。支持版本校验的客户端还可将 `digest` 作为 `expected_digest` 传回。文件或工程发生变化后重新核对。
-- **本机扩展版联测** 使用临时 SCL 文件，将注释从 `// before` 改为 `// after`。实际 FieldLink 修改流程调用 SuperPLC 的准备、预演和正式提交接口，依次收到 `ready`、`dry_run_ok`、`applied`。模拟博途侧记录了 1 次同步、1 次编译和 1 次保存，最终回比通过。该流程使用本机扩展版，公开版可复现下方两项策略测试。
+- **此前的本机扩展版联测** 使用临时 SCL 文件，将注释从 `// before` 改为 `// after`。实际 FieldLink 修改流程调用 SuperPLC 的准备、预演和正式提交接口，依次收到 `ready`、`dry_run_ok`、`applied`。模拟博途侧记录了 1 次同步、1 次编译和 1 次保存，最终回比通过。该流程使用本机扩展版，公开版可复现下方两项策略测试。
 
 工程保存、CPU 下载和运行值写入分别核实。需要处理结果不明的任务时，先查原 `event_id`。客户端收到请求或发送回执都不能单独证明设备已执行。
 
@@ -55,16 +83,15 @@ $python = ".\env\Scripts\python.exe"
 & $python -B -X utf8 -m unittest scripts.dev.test_s7_runtime scripts.dev.test_opcua_runtime
 ```
 
-本次在 Windows x64、Python 3.14.4 下完成 170 项核心测试和 9 项运行时测试。示例测试中使用明文的 OPC UA 回环端点仅供本机测试。实际接入见 [S7 运行时](S7_RUNTIME.md) 和 [OPC UA 运行时](OPCUA_RUNTIME.md)。
+本次在 Windows x64、Python 3.14.4 下完成 174 项核心测试和 9 项运行时测试。示例测试中使用明文的 OPC UA 回环端点仅供本机测试。实际接入见 [S7 运行时](S7_RUNTIME.md) 和 [OPC UA 运行时](OPCUA_RUNTIME.md)。
 
 ### 另测公开版 FieldLink
 
-只需要 FieldLink 源码和导入审批模块所需的 SDK。以下命令将指定版本放入一个新的相邻目录。已有对应版本时直接使用其路径。无需填写账号、令牌或项目地址。
+使用 FieldLink R10 源码和上面建立的 SuperPLC 环境。以下命令将指定版本放入一个新的相邻目录。已有对应版本时直接使用其路径。无需填写账号、令牌或项目地址。
 
 ```powershell
 git clone https://github.com/qocfick-dotcom/skydive-fieldlink.git ..\fieldlink-compat
-git -C ..\fieldlink-compat switch --detach 0ce8f75ed641e59df0f2a1aed641a9b18163ebf5
-.\env\Scripts\python.exe -m pip install qqbot-agent-sdk==1.2.2
+git -C ..\fieldlink-compat switch --detach v10.0.0
 .\env\Scripts\python.exe -I -B -X utf8 scripts\dev\test_fieldlink_compat.py ..\fieldlink-compat
 ```
 
