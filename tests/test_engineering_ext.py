@@ -167,6 +167,23 @@ class _RouteTools(SuperPLCMCPTools):
 
 # ---------------------------------------------------------------- tests
 class PureHelperTests(unittest.TestCase):
+    def test_flat_v20_array_names_are_canonicalized(self):
+        native = "Recipe.ServoAxis.ServoAxis[1].Pos.Pos[1]"
+        members = [_Obj(native, Members=[]), _Obj("Data.Data", Members=[])]
+        ext = object.__new__(TiaEngineeringExtService)
+        paths = [p for p, _ in ext._iter_members(members)]
+        self.assertEqual(paths, ["Recipe.ServoAxis[1].Pos[1]", "Data.Data"])
+        self.assertEqual(ext._member_snapshot(paths[0], members[0])["native_name"], native)
+
+    def test_array_members_use_plc_symbolic_paths(self):
+        pos = _Obj("Pos", Members=_Collection([_Obj("Pos[1]", Members=[])]))
+        axis = _Obj("ServoAxis", Members=_Collection([_Obj("ServoAxis[2]", Members=[pos])]))
+        recipe = _Obj("Recipe", Members=[axis])
+        ext = object.__new__(TiaEngineeringExtService)
+        paths = [p for p, _ in ext._iter_members([recipe])]
+        self.assertIn("Recipe.ServoAxis[2].Pos[1]", paths)
+        self.assertFalse(any("ServoAxis.ServoAxis" in p for p in paths))
+
     def test_classify_access(self):
         self.assertEqual(classify_access("Write"), "write")
         self.assertEqual(classify_access("ReadWriteAndSymbol"), "write")
@@ -263,6 +280,37 @@ class TransactionTests(unittest.TestCase):
         self.assertIn(("exclusive_dispose",), ext.manager.portal.log)
 
 
+class ReferenceCompletenessTests(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import patch
+        stub = _Obj("CrossReference", CrossReferenceFilter=_Obj("Filter", AllObjects="all"))
+        modules = patch.dict(sys.modules, {"Siemens.Engineering.CrossReference": stub})
+        modules.start()
+        self.addCleanup(modules.stop)
+        self.ext = TiaEngineeringExtService(_Obj("Manager", _project_service=_Obj("svc",
+            _iter_tag_tables=lambda: [(_Obj("Table", Tags=[_Obj("A")]), "Folder")])))
+        self.ext._find_xref_target = lambda *_: (None, "tag")
+        ref = _Obj("Child", Locations=[_Obj("write", Access="Write", ReferenceLocation="N2")])
+        self.nodes = [_Obj("Root", References=[], Children=[_Obj("Member", References=[ref])])]
+        self.ext._xref_service = lambda *_: _Obj("service", GetCrossReferences=lambda *_: _Obj("result", Sources=self.nodes))
+
+    def test_nested_writer_is_used(self):
+        r = self.ext.cross_references(["A"], access_filter="write")
+        self.assertEqual(r["results"][0]["write_locations"], ["Child @ N2"])
+        self.assertFalse(r["truncated"])
+        self.assertTrue(self.ext.cross_references(["A"], max_depth=0)["truncated"])
+        self.assertEqual(self.ext.unused_tags()["unused_count"],0)
+
+    def test_failed_enumeration_not_unused(self):
+        class Broken:
+            def __iter__(self):
+                raise RuntimeError("enumeration failed")
+        self.nodes = Broken()
+        self.assertEqual(self.ext.cross_references(["A"])["status"],"partial")
+        r = self.ext.unused_tags()
+        self.assertEqual((r["status"],r["unused_count"]), ("partial",0))
+
+
 class ChangeTransactionTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -280,17 +328,57 @@ class ChangeTransactionTests(unittest.TestCase):
         result = self._ext().change_transaction("WS", str(self.root), ["\\PLC\\Missing.scl"])
         self.assertEqual(result["status"], "preflight_failed")
 
-    def test_dry_run_then_confirmation(self):
+    def test_dry_run_and_reject_stale_review(self):
         ext = self._ext()
         dry = ext.change_transaction("WS", str(self.root), ["\\PLC\\A.scl"])
         self.assertEqual(dry["status"], "dry_run_ok")
         self.assertEqual(len(ext.manager._vci_service.push_calls), 1)
-        refused = ext.change_transaction("WS", str(self.root), ["\\PLC\\A.scl"], dry_run=False)
-        self.assertEqual(refused["status"], "confirmation_required")
+        (self.root / "PLC" / "A.scl").write_text("FUNCTION A : Void\nEND_FUNCTION", encoding="utf8")
+        refused = ext.change_transaction("WS", str(self.root), [r"\PLC\A.scl"], dry_run=False,
+                                         expected_digest=dry["digest"])
+        self.assertEqual(refused["status"], "preflight_failed")
+        self.assertFalse(ext.manager.portal.log)
+        self.assertEqual(ext.manager._vci_service.saved, 0)
+
+    def test_direct_scope_and_legacy_options(self):
+        ext = self._ext()
+        paths = [r"\PLC\A.scl"]
+        for opt in (dict(force=True), dict(use_transaction=False), dict(compile=False), dict(confirmation="wrong")):
+            self.assertEqual(ext.change_transaction("WS",str(self.root),paths,dry_run=False,**opt)["status"],
+                             "confirmation_required")
+        self.assertFalse(ext.manager._vci_service.push_calls)
+        r = ext.change_transaction("WS", str(self.root), paths, dry_run=False)
+        self.assertEqual((r["status"], r["changed"]), ("applied", 1))
+        self.assertEqual([c["dry_run"] for c in ext.manager._vci_service.push_calls], [True, False])
+        self.assertEqual((ext.manager.compiled, ext.manager._vci_service.saved), (1, 1))
+        self.assertNotIn("backup_dir", r)
+
+    def test_noop_before_exclusive_access(self):
+        ext = self._ext()
+        v = ext.manager._vci_service
+        def equal(**kw):
+            self.assertTrue(kw["dry_run"])
+            return dict(status="dry_run", items=[dict(path=r"\PLC\A.scl", status="up_to_date")])
+        v.push_workspace_all = equal
+        v.compare_workspace = lambda **kw: self.fail("extra comparison")
+        r = ext.change_transaction("WS",str(self.root),[r"\PLC\A.scl"],dry_run=False,backup=True)
+        self.assertEqual((r["status"], r["changed"]), ("nothing_to_push", 0))
+        self.assertFalse(ext.manager.portal.log)
+        self.assertFalse((self.root/"backups").exists())
+        self.assertEqual((ext.manager.compiled, v.saved), (0, 0))
+
+    def test_unsaved_after_compiler_error(self):
+        ext = self._ext()
+        ext.manager.compile_plc = lambda: dict(state="Error", error_count=1, messages=[])
+        r = ext.change_transaction("WS",str(self.root),[r"\PLC\A.scl"],dry_run=False)
+        self.assertEqual(r["status"], "applied_compile_failed")
+        self.assertTrue(r["transaction"]["committed"])
+        self.assertEqual(ext.manager._vci_service.saved, 0)
+        self.assertTrue(r["save"]["skipped"])
 
     def test_apply_commits_compiles_and_saves(self):
         ext = self._ext()
-        result = ext.change_transaction("WS", str(self.root), ["\\PLC\\A.scl"], dry_run=False, confirmation=CONFIRM_CHANGE_TRANSACTION)
+        result = ext.change_transaction("WS", str(self.root), ["\\PLC\\A.scl"], dry_run=False, backup=True, confirmation=CONFIRM_CHANGE_TRANSACTION)
         self.assertEqual(result["status"], "applied")
         real_push = ext.manager._vci_service.push_calls[-1]
         self.assertFalse(real_push["save_project"])
@@ -306,6 +394,68 @@ class ChangeTransactionTests(unittest.TestCase):
         self.assertNotIn(("commit",), ext.manager.portal.log)
         self.assertEqual(ext.manager.compiled, 0)
         self.assertEqual(ext.manager._vci_service.saved, 0)
+
+    def test_transaction_preflight_requires_every_path(self):
+        for rows in (
+            [],
+            [{"path": "\\PLC\\A.scl", "status": "blocked"}],
+            [{"path": "\\PLC\\B.scl", "status": "would_push"}],
+        ):
+            ext = self._ext()
+            ext.manager._vci_service.push_workspace_all = lambda **kw: dict(status="dry_run", items=rows)
+            for dry in (True, False):
+                r = ext.change_transaction(
+                    "WS",
+                    str(self.root),
+                    ["\\PLC\\A.scl"],
+                    dry_run=dry,
+                    confirmation=CONFIRM_CHANGE_TRANSACTION,
+                )
+                self.assertEqual(r["status"], "preflight_failed")
+            self.assertEqual(ext.manager.compiled, 0)
+
+    def test_transaction_reports_uncertain_commit(self):
+        for tx in (True, False):
+            ext = self._ext()
+            old = ext.manager._vci_service.push_workspace_all
+
+            def push(**kwargs):
+                if kwargs["dry_run"]:
+                    return old(**kwargs)
+                raise RuntimeError("connection lost")
+
+            ext.manager._vci_service.push_workspace_all = push
+            r = ext.change_transaction(
+                "WS",
+                str(self.root),
+                ["\\PLC\\A.scl"],
+                dry_run=False,
+                use_transaction=tx,
+                confirmation=CONFIRM_CHANGE_TRANSACTION,
+            )
+            self.assertEqual(r["status"], "changed_unverified")
+
+    def test_post_compare_requires_full_coverage(self):
+        for items in (
+            [],
+            [{"path": "\\PLC\\A.scl", "classification": "conflict"}],
+            [{"path": "\\PLC\\B.scl", "classification": "equal"}],
+        ):
+            ext = self._ext()
+            ext.manager._vci_service.compare_workspace = lambda **kw: dict(items=items)
+            r = ext.change_transaction(
+                "WS", str(self.root), ["\\PLC\\A.scl"], dry_run=False, confirmation=CONFIRM_CHANGE_TRANSACTION
+            )
+            self.assertFalse(r["post_compare"]["verified"])
+            self.assertEqual(r["status"], "changed_unverified")
+
+    def test_failed_save_is_not_success(self):
+        ext = self._ext()
+        ext.manager._vci_service._save_project = lambda: {"ok": False}
+        r = ext.change_transaction(
+            "WS", str(self.root), ["\\PLC\\A.scl"], dry_run=False, confirmation=CONFIRM_CHANGE_TRANSACTION
+        )
+        self.assertEqual(r["status"], "applied_save_failed")
 
 
 class _Mapping:
@@ -488,7 +638,7 @@ class WiringTests(unittest.TestCase):
         tools = _RouteTools(_Runtime(manager))
         tools.call("superplc_xref", {"object_names": ["oOP30_StartLamp"], "access_filter": "write"})
         self.assertEqual(manager.calls[-1][0], "ext_cross_references")
-        rejected = tools.call("superplc_online_fingerprint", {"address": "192.168.0.100", "save_path": "relative.json"})
+        rejected = tools.call("superplc_online_fingerprint", {"address": "192.0.2.10", "save_path": "relative.json"})
         self.assertFalse(rejected["ok"])
 
     def test_change_transaction_requires_offline_when_applying(self):

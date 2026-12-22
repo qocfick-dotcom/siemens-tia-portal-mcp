@@ -10,25 +10,22 @@ Each feature cites its manual section (TIA Portal Openness system manual, 11/202
 - VCI mapping path update .................... 5.14.12 (WorkspaceMapping.RelativeWorkspacePath)
 - VCI workspace create / InitializeStatus .... 5.14.16, 5.14.17
 
-All mutating entry points default to dry-run and require an explicit
-confirmation token, matching the existing SuperPLC safety conventions.
+Scoped VCI sync accepts explicit dry_run=False. Recovery and destructive
+operations retain their original confirmation contracts.
 """
 from __future__ import annotations
 
 import json
+import re
 import shutil
+import time
+import hashlib
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional
 
-# This module is hot-reloaded on every extension call (TiaApiFacade._reload_engineering_ext);
-# reload the tracker with it so fixes there also apply without restarting MCP.
-import importlib as _importlib
-
-from src import vci_dirty_tracker as _vci_dirty_tracker
-
-_importlib.reload(_vci_dirty_tracker)
+from src.mcp.jobs import progress
 
 XREF_FILTERS = {
     "all": "AllObjects",
@@ -224,9 +221,9 @@ class TiaEngineeringExtService:
             "path": self._s(getattr(source, "Path", "")),
             "references": [],
         }
-        for ref in self._iter(getattr(source, "References", None)):
+        for ref in getattr(source, "References", ()):
             locations = []
-            for loc in self._iter(getattr(ref, "Locations", None)):
+            for loc in getattr(ref, "Locations", ()):
                 if budget["locations"] <= 0:
                     entry["truncated"] = True
                     break
@@ -244,14 +241,20 @@ class TiaEngineeringExtService:
                 "path": self._s(getattr(ref, "Path", "")),
                 "locations": locations,
             })
-        if depth < max_depth:
+        descendants = getattr(source, "Children", ())
+        if depth >= max_depth:
+            if next(iter(descendants), None) is not None:
+                entry["truncated"] = True
+        else:
             children = []
-            for child in self._iter(getattr(source, "Children", None)):
+            for child in descendants:
                 if budget["locations"] <= 0:
                     entry["truncated"] = True
                     break
                 child_entry = self._serialize_source(child, depth + 1, max_depth, budget, access_filter)
-                if child_entry["references"] or child_entry.get("children"):
+                if child_entry.get("truncated"):
+                    entry["truncated"] = True
+                if child_entry["references"] or child_entry.get("children") or child_entry.get("truncated"):
                     children.append(child_entry)
             if children:
                 entry["children"] = children
@@ -277,6 +280,14 @@ class TiaEngineeringExtService:
             raise ValueError("access_filter must be read, write, call or other")
         enum_value = getattr(CrossReferenceFilter, XREF_FILTERS[filter])
         budget = {"locations": max(1, int(max_locations))}
+        def writers_in(nodes):
+            for node in nodes:
+                for ref in node["references"]:
+                    for loc in ref["locations"]:
+                        if loc["access_class"] == "write":
+                            yield f"{ref['path'] or ref['name']} @ {loc['reference_location']}"
+                yield from writers_in(node.get("children", ()))
+
         results = []
         for name in names:
             try:
@@ -284,16 +295,11 @@ class TiaEngineeringExtService:
                 xref = self._xref_service(obj).GetCrossReferences(enum_value)
                 sources = [
                     self._serialize_source(src, 0, max(0, int(max_depth)), budget, access_filter or None)
-                    for src in self._iter(getattr(xref, "Sources", None))
+                    for src in xref.Sources
                 ]
-                writers = sorted({
-                    f"{ref['path'] or ref['name']} @ {loc['reference_location']}"
-                    for src in sources
-                    for ref in src["references"]
-                    for loc in ref["locations"]
-                    if loc["access_class"] == "write"
-                })
-                results.append({"name": name, "kind": kind, "ok": True, "sources": sources, "write_locations": writers})
+                results.append(dict(name=name, kind=kind, ok=True, sources=sources,
+                                    write_locations=sorted(set(writers_in(sources))),
+                                    truncated=any(src.get("truncated") for src in sources)))
             except Exception as exc:
                 results.append({"name": name, "ok": False, "error": str(exc)})
         return {
@@ -302,6 +308,7 @@ class TiaEngineeringExtService:
             "access_filter": access_filter or None,
             "results": results,
             "location_budget_left": budget["locations"],
+            "truncated": any(r.get("truncated") for r in results),
             "note": "Member-level objects (DB/tag members) are reported as text only (manual 5.11.2.8).",
         }
 
@@ -310,25 +317,28 @@ class TiaEngineeringExtService:
         from Siemens.Engineering.CrossReference import CrossReferenceFilter  # type: ignore
 
         wanted = {str(n).casefold() for n in (tag_table_names or []) if str(n).strip()}
+        def has_references(sources):
+            for src in sources:
+                for ref in src.References:
+                    if next(iter(ref.Locations), None) is not None:
+                        return True
+                if has_references(getattr(src, "Children", ())):
+                    return True
+            return False
+
         unused, checked, errors = [], 0, []
         for table, group in self._project_svc._iter_tag_tables():
             table_name = self._s(getattr(table, "Name", ""))
             if wanted and table_name.casefold() not in wanted:
                 continue
-            for tag in self._iter(getattr(table, "Tags", None)):
+            for tag in table.Tags:
                 if checked >= max_tags:
                     break
                 checked += 1
                 tag_name = self._s(getattr(tag, "Name", ""))
                 try:
                     xref = self._xref_service(tag).GetCrossReferences(CrossReferenceFilter.AllObjects)
-                    has_location = any(
-                        True
-                        for src in self._iter(getattr(xref, "Sources", None))
-                        for ref in self._iter(getattr(src, "References", None))
-                        for _loc in self._iter(getattr(ref, "Locations", None))
-                    )
-                    if not has_location:
+                    if not has_references(xref.Sources):
                         unused.append({
                             "tag_table": table_name,
                             "group": group,
@@ -353,12 +363,22 @@ class TiaEngineeringExtService:
     def _iter_members(self, members: Any, prefix: str = "") -> Iterable[tuple[str, Any]]:
         for member in self._iter(members):
             name = self._s(getattr(member, "Name", ""))
-            path = f"{prefix}.{name}" if prefix else name
+            # Array containers expose children named again as ArrayName[index].
+            # Use the PLC symbolic path, not ArrayName.ArrayName[index].
+            leaf = prefix.rsplit(".", 1)[-1] if prefix else ""
+            if leaf and name.startswith(leaf + "["):
+                parent = prefix.rsplit(".", 1)[0] if "." in prefix else ""
+                path = f"{parent}.{name}" if parent else name
+            else:
+                path = f"{prefix}.{name}" if prefix else name
+            # Some V20 interfaces expose a flat collection whose Name already
+            # contains this redundant container, e.g. Recipe.Axis.Axis[1].
+            path = re.sub(r"(^|\.)([^.\[\]]+)\.\2(?=\[)", r"\1\2", path)
             yield path, member
             yield from self._iter_members(getattr(member, "Members", None), path)
 
     def _member_snapshot(self, path: str, member: Any) -> Dict[str, Any]:
-        out: Dict[str, Any] = {"path": path}
+        out: Dict[str, Any] = {"path": path, "native_name": self._s(getattr(member, "Name", ""))}
         for attr, key in (("DataTypeName", "data_type"), ("StartValue", "start_value"), ("Retain", "retain"), ("ExternalWritable", "external_writable")):
             try:
                 out[key] = self._s(member.GetAttribute(attr))
@@ -408,7 +428,8 @@ class TiaEngineeringExtService:
                     if len(rows) >= max_members:
                         break
                     rows.append(self._member_snapshot(path, member))
-            return {"status": "read", "block_name": block_name, "members": rows, "count": len(rows)}
+            return {"status": "read", "block_name": block_name, "members": rows, "count": len(rows),
+                    "service_revision": "canonical-arrays-hmi-tables-20261207"}
 
         plan, missing = [], []
         for path, new_value in values.items():
@@ -892,11 +913,10 @@ class TiaEngineeringExtService:
         file paths to edit. Changes only workspace files, never the TIA project.
         """
         root = Path(local_path)
-        ws = self._workspace(workspace_name)
         paths: List[str] = [str(p) for p in (relative_paths or []) if str(p).strip()]
         unmapped: List[str] = []
         if block_names:
-            entries = self._mapping_entries(ws)
+            entries = self._mapping_entries(self._workspace(workspace_name))
             for name in block_names:
                 hits = self._distinct_paths([e for e in entries if e["name"] == str(name).strip()])
                 if hits:
@@ -929,11 +949,12 @@ class TiaEngineeringExtService:
             "status": "ready" if not blocking and not unmapped and not not_found else "attention",
             "dry_run": bool(dry_run),
             "duration_seconds": pull.get("duration_seconds"),
+            "lookup_ms": pull.get("lookup_ms"), "selection": pull.get("selection"),
             "pulled": pull.get("pulled", 0),
             "files": files,
             "unmapped_block_names": unmapped,
             "paths_without_mapping": not_found,
-            "next_step": "Edit the 'ready' files, then superplc_change_transaction(auto_detect=true).",
+            "next_step": "Use only ready paths. For an authorized sync call change_transaction once with relative_paths and dry_run=false.",
         }
 
     # ------------------------------------------------------------------
@@ -945,7 +966,7 @@ class TiaEngineeringExtService:
         root = Path(local_path)
         if not root.is_dir():
             raise ValueError(f"local_path does not exist: {root}")
-        diff = DirtyTracker(root).diff()
+        diff = DirtyTracker(root).diff(refresh_baseline=False)
         diff["status"] = "ok" if diff.get("baseline") else "no_baseline"
         return diff
 
@@ -997,100 +1018,284 @@ class TiaEngineeringExtService:
         dry_run: bool = True,
         confirmation: str = "",
         compile: bool = True,
-        backup: bool = True,
+        backup: bool = False,
         use_transaction: bool = True,
         force: bool = False,
         auto_detect: bool = False,
+        expected_digest: str = "",
     ) -> Dict[str, Any]:
-        """Encoding preflight -> backup -> compare -> push (one undo unit) -> compile -> compare -> save.
-
-        auto_detect=True with no relative_paths takes the changed files from the local
-        dirty-file baseline (src/vci_dirty_tracker.py).
-        """
+        """Plan and synchronize the named files in one call, then compile, save and verify."""
         from src.vci_dirty_tracker import DirtyTracker
 
         root = Path(local_path)
-        paths = [str(p) for p in (relative_paths or []) if str(p).strip()]
+        if not workspace_name.strip() or not root.is_absolute():
+            raise ValueError("Need a workspace name and absolute workspace root")
+        if any(type(flag) is not bool for flag in (dry_run, compile, backup, use_transaction, force, auto_detect)):
+            raise ValueError("Expected boolean sync options")
+        if relative_paths is not None and (not isinstance(relative_paths, list)
+                or any(not isinstance(p, str) or not p.strip() for p in relative_paths)):
+            raise ValueError("Expected explicit file paths")
+        paths = list(dict.fromkeys(relative_paths or ()))
+        # A normal apply is explicit, scoped and reversible. Legacy confirmations
+        # still work. Never silently broaden an ordinary request to recovery.
+        if not dry_run and confirmation != CONFIRM_CHANGE_TRANSACTION and (
+                confirmation or not paths or force or not use_transaction or not compile):
+            return dict(status="confirmation_required", error="Explicit confirmation required for nonstandard sync")
         dirty = None
         if not paths and auto_detect:
             dirty = DirtyTracker(root).diff()
             if not dirty.get("baseline"):
-                return {"status": "validation_failed", "error": "no dirty-file baseline yet; run superplc_vci_compare_workspace once, or pass relative_paths", "dirty_detection": dirty}
+                return {
+                    "status": "validation_failed",
+                    "error": "no dirty-file baseline yet; run superplc_vci_compare_workspace once, or pass relative_paths",
+                    "dirty_detection": dirty,
+                }
             if not dirty["dirty"]:
-                return {"status": "nothing_to_push", "workspace_name": workspace_name, "dirty_detection": dirty}
+                return {
+                    "status": "nothing_to_push", "changed": 0,
+                    "workspace_name": workspace_name,
+                    "dirty_detection": dirty,
+                }
             paths = list(dirty["dirty"])
         if not paths:
             raise ValueError("relative_paths is required (or set auto_detect=true)")
-        report: Dict[str, Any] = {"workspace_name": workspace_name, "relative_paths": paths, "dry_run": bool(dry_run)}
+        report: Dict[str, Any] = {
+            "workspace_name": workspace_name,
+            "relative_paths": paths,
+            "dry_run": bool(dry_run),
+        }
         if dirty is not None:
             report["dirty_detection"] = {k: v for k, v in dirty.items() if k != "dirty"}
+        from src.tia_vci_connect_blocks import vci_paths_equivalent
+
+        # Times cover the full STA operation, including transaction disposal.
+        steps = report["phase_ms"] = {}
+        previous = None
+        clock = time.monotonic()
+        def phase(name):
+            nonlocal previous, clock
+            now = time.monotonic()
+            if previous is not None:
+                steps[previous] = round((now - clock) * 1000)
+            previous, clock = name, now
+            if name:
+                progress(name)
+
+        phase("preflight")
+        root = root.resolve()
+        for path in paths:
+            if not (root / path.lstrip("\\/")).resolve().is_relative_to(root):
+                return dict(report, status="validation_failed", error="VCI path outside workspace")
+
+        def complete(batch, allowed=None):
+            rows = batch.get("items", [])
+            if (
+                batch.get("workspace_found") is False
+                or batch.get("failed")
+                or batch.get("blocked")
+                or len(rows) != len(paths)
+            ):
+                return False
+            remaining = set(paths)
+            for row in rows:
+                actual = row.get("path") or row.get("relative_path")
+                if not actual or (allowed and row.get("status") not in allowed):
+                    return False
+                if actual in remaining:
+                    remaining.remove(actual)
+                else:
+                    matches = [p for p in remaining if vci_paths_equivalent(actual, p, root)]
+                    if len(matches) != 1:
+                        return False
+                    remaining.remove(matches[0])
+            return not remaining
+
+        def snapshot():
+            result = {}
+            for rel in paths:
+                path = (root / rel.lstrip("\\/")).resolve()
+                if path != root and path.is_relative_to(root) and path.is_file():
+                    result[rel] = hashlib.sha256(path.read_bytes()).digest()
+            return result
+        baseline = snapshot()
         preflight = self._encoding_preflight(root, paths)
         report["encoding_preflight"] = preflight
         bad = [r for r in preflight if not r.get("ok")]
         if bad:
-            report.update({"status": "preflight_failed", "error": "encoding/structure preflight failed", "failed_files": bad})
+            report.update(
+                {
+                    "status": "preflight_failed",
+                    "error": "encoding/structure preflight failed",
+                    "failed_files": bad,
+                }
+            )
             return report
-        plan = self._vci.push_workspace_all(workspace_name=workspace_name, local_path=str(root), dry_run=True, relative_paths=paths, force=force)
-        report["plan_summary"] = {k: plan.get(k) for k in ("status", "planned", "skipped_equal", "failed", "blocked") if k in plan}
+        phase("compare_plan")
+        plan = self._vci.push_workspace_all(
+            workspace_name=workspace_name,
+            local_path=str(root),
+            dry_run=True,
+            relative_paths=paths,
+            force=force,
+            _in_transaction=True,
+        )
+        report["plan_summary"] = {
+            k: plan.get(k) for k in ("status", "planned", "skipped_equal", "failed", "blocked", "selection", "lookup_ms") if k in plan
+        }
         report["plan_items"] = [
-            {k: item.get(k) for k in ("path", "status", "guard_reason", "error", "classification") if k in item}
+            {
+                k: item.get(k)
+                for k in ("path", "status", "guard_reason", "error", "classification")
+                if k in item
+            }
             for item in plan.get("items", [])
         ]
+        if plan.get("status") != "dry_run" or not complete(plan, {"would_push", "up_to_date"}):
+            return dict(
+                report, status="preflight_failed", error=plan.get("error") or "VCI preflight failed or mapping coverage incomplete"
+            )
+        if len(baseline) != len(paths) or snapshot() != baseline:
+            return dict(report, status="preflight_failed", error="workspace changed while planning")
+        # Explicit review is optional. Direct apply never needs a prior call.
+        if dry_run or expected_digest:
+            digest = hashlib.sha256()
+            digest.update(json.dumps([workspace_name, str(root), compile, use_transaction, force,
+                                      [(k, v.hex()) for k, v in baseline.items()]]).encode())
+            report["digest"] = digest.hexdigest()
+            if expected_digest and expected_digest != report["digest"]:
+                return dict(report, status="preflight_failed", error="Reviewed scope or content changed")
         if dry_run:
-            report.update({"status": "dry_run_ok", "required_confirmation": CONFIRM_CHANGE_TRANSACTION})
+            phase(None)
+            # FieldLink and earlier clients echo this field on reviewed two-step syncs.
+            report.update(status="dry_run_ok", required_confirmation=CONFIRM_CHANGE_TRANSACTION)
             return report
-        if confirmation != CONFIRM_CHANGE_TRANSACTION:
-            report.update({"status": "confirmation_required", "error": f"confirmation must equal {CONFIRM_CHANGE_TRANSACTION}"})
-            return report
+        if not force and all(row["status"] == "up_to_date" for row in plan["items"]):
+            phase(None)
+            return dict(report, status="nothing_to_push", changed=0)
         if backup:
+            phase("backup")
             report["backup_dir"] = self._backup(root, paths)
+        phase("push")
         push: Dict[str, Any] = {}
         try:
-            with self.exclusive_transaction(f"push {len(paths)} file(s)", use_transaction=use_transaction) as tx:
+            entered = time.monotonic()
+            with self.exclusive_transaction(
+                f"push {len(paths)} file(s)", use_transaction=use_transaction
+            ) as tx:
+                locked = time.monotonic()
+                steps["access"] = round((locked - entered)*1000)
+                if snapshot() != baseline:
+                    return dict(report, status="preflight_failed", error="workspace changed before push")
                 push = self._vci.push_workspace_all(
-                    workspace_name=workspace_name, local_path=str(root), dry_run=False,
-                    relative_paths=paths, force=force, compile_after=False, save_project=False,
+                    workspace_name=workspace_name,
+                    local_path=str(root),
+                    dry_run=False,
+                    relative_paths=paths,
+                    force=force,
+                    compile_after=False,
+                    save_project=False,
+                    _in_transaction=True,
                 )
-                push_failed = int(push.get("failed", 0) or 0)
-                tx["commit"] = push_failed == 0
+                push_ok = push.get("status") == "pushed" and complete(push, {"pushed", "up_to_date"})
+                if snapshot() != baseline:
+                    push_ok = False
+                    report["workspace_changed"] = True
+                tx["commit"] = push_ok
                 report["transaction"] = {"used": use_transaction}
+                exiting = time.monotonic()
+            steps["dispose"] = round((time.monotonic() - exiting)*1000)
         except Exception as exc:
-            report.update({"status": "rolled_back", "error": f"transaction aborted: {exc}"})
+            report.update({"status": "changed_unverified", "error": f"Transaction outcome unknown: {exc}"})
             return report
-        report["push"] = {k: push.get(k) for k in ("status", "pushed", "failed", "skipped_equal") if k in push}
+        report["push"] = {
+            k: push.get(k) for k in ("status", "pushed", "failed", "skipped_equal", "selection", "lookup_ms") if k in push
+        }
         report["push_items"] = [
-            {k: item.get(k) for k in ("path", "status", "error") if k in item}
-            for item in push.get("items", []) if item.get("status") not in ("up_to_date",)
+            {k: item.get(k) for k in ("path", "status", "error", "duration_seconds", "preflight_ms",
+                                      "synchronize_ms", "readback_ms") if k in item}
+            for item in push.get("items", [])
+            if item.get("status") not in ("up_to_date",)
         ]
-        report["transaction"]["committed"] = bool(int(push.get("failed", 0) or 0) == 0)
+        report["transaction"]["committed"] = push_ok
+        report["changed"] = sum(row["status"] == "pushed" for row in push.get("items", [])) if push_ok else None
         if not report["transaction"]["committed"]:
             report["status"] = "rolled_back" if use_transaction else "partial"
-            report["error"] = "one or more pushes failed; " + ("all changes in this batch were rolled back" if use_transaction else "earlier pushes remain applied")
+            report["error"] = "one or more pushes failed; " + (
+                "all changes in this batch were rolled back"
+                if use_transaction
+                else "earlier pushes remain applied"
+            )
             return report
-        if compile:
-            from src.tia_code_transform_service import compile_result_ok
+        if not report["changed"]:
+            phase(None)
+            return dict(report, status="nothing_to_push")
+        try:
+            if compile:
+                from src.tia_code_transform_service import compile_result_ok
 
-            compile_result = self.manager.compile_plc()
-            report["compile"] = {k: compile_result.get(k) for k in ("state", "error_count", "warning_count") if isinstance(compile_result, dict)}
-            report["compile_messages"] = [
-                m for m in (compile_result.get("messages") or []) if str(m.get("state", "")).lower() in {"error", "warning"}
-            ][:50] if isinstance(compile_result, dict) else []
-            compile_ok = compile_result_ok(compile_result) if isinstance(compile_result, dict) else False
-        else:
-            compile_ok = True
-        compare = self._vci.compare_workspace(workspace_name=workspace_name, local_path=str(root), relative_paths=paths)
-        not_equal = [
-            {"path": item.get("path"), "classification": item.get("classification")}
-            for item in compare.get("items", []) if item.get("classification") != "equal"
-        ]
-        report["post_compare"] = {"not_equal": not_equal, "checked": len(compare.get("items", []))}
-        save = self._vci._save_project()
-        report["save"] = save
-        if not save.get("ok"):
-            # The post-compare recorded Equal files as synced; without a saved project that is not durable.
+                phase("compile")
+                # The transaction owns its single save. The public compile tool
+                # still saves by default outside this transaction.
+                compile_result = getattr(self.manager, "compile_for_transaction", self.manager.compile_plc)()
+                report["compile"] = {
+                    k: compile_result.get(k)
+                    for k in ("state", "error_count", "warning_count", "compiler_ms", "clean_messages_skipped")
+                    if isinstance(compile_result, dict)
+                }
+                report["compile_messages"] = (
+                    [
+                        m
+                        for m in (compile_result.get("messages") or [])
+                        if str(m.get("state", "")).lower() in {"error", "warning"}
+                    ][:50]
+                    if isinstance(compile_result, dict)
+                    else []
+                )
+                compile_ok = compile_result_ok(compile_result) if isinstance(compile_result, dict) else False
+            else:
+                compile_ok = True
+            if not compile_ok:
+                phase(None)
+                report.update(status="applied_compile_failed", save={"ok": False, "skipped": True},
+                              error="Changes committed in TIA, compilation failed. Not saved. Inspect diagnostics before editing.")
+                DirtyTracker(root).forget(paths)
+                return report
+            phase("save")
+            save = self._vci._save_project()
+            report["save"] = save
+            phase("verify")
+            compare = self._vci.compare_workspace(
+                workspace_name=workspace_name, local_path=str(root), relative_paths=paths
+            )
+            not_equal = [
+                {"path": item.get("path"), "classification": item.get("classification")}
+                for item in compare.get("items", [])
+                if item.get("classification") != "equal"
+            ]
+            verified = compare.get("status", "dry_run") == "dry_run" and complete(compare) and not not_equal
+            report["post_compare"] = {
+                "not_equal": not_equal,
+                "checked": len(compare.get("items", [])),
+                "selection": compare.get("selection"), "lookup_ms": compare.get("lookup_ms"),
+                "verified": verified,
+            }
+            phase(None)
+            if not save.get("ok") or not verified:
+                DirtyTracker(root).forget(paths)
+            if not save.get("ok"):
+                report["status"] = "applied_save_failed"
+            elif not verified:
+                report.update(status="changed_unverified", error="VCI verification failed or incomplete")
+            else:
+                report["status"] = "applied"
+        except Exception as exc:
+            report.update(status="changed_unverified", error=f"Post-commit verification failed: {exc}")
             DirtyTracker(root).forget(paths)
-        report["status"] = "applied" if compile_ok and save.get("ok") else ("applied_compile_failed" if not compile_ok else "applied_save_failed")
-        report["undo_hint"] = "In TIA Portal the whole batch is one undo entry named 'SuperPLC: push ...' until the project is closed."
+            return report
+        if use_transaction:
+            report["undo_hint"] = (
+                "In TIA Portal the whole batch is one undo entry named 'SuperPLC: push ...' until the project is closed."
+            )
         return report
 
     # ------------------------------------------------------------------

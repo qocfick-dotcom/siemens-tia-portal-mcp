@@ -6,6 +6,9 @@ from typing import Any, Dict, Iterable, List, Optional
 from src.mcp.observability import current_event_id, get_event_recorder
 
 
+_KEEP_ONLINE_USERS = "KeepOnlineUserManagementData"
+
+
 class TiaOnlineService:
     """TIA Portal Openness online engineering operations.
 
@@ -191,13 +194,11 @@ class TiaOnlineService:
             "plc_name": self.manager.plc_display_name,
             "online_state": self._enum_name(provider.State),
         }
-        try:
-            result["configured"] = bool(provider.Configuration.IsConfigured)
-        except Exception as exc:
-            # ConnectionConfiguration may be temporarily unavailable on an attached
-            # UI session.  Provider.State remains the authoritative mutation gate.
-            result["configured"] = None
-            result["configuration_status_error"] = str(exc)
+        # Mutation guards need only the authoritative State. Reading Configuration
+        # can initialize native communication components, and has failed in V20
+        # before an import even starts. Inspect it explicitly via configuration().
+        result["configured"] = None
+        result["configuration_status"] = "not_queried_use_online_configuration"
         return result
 
     def connect(self, **selection) -> Dict[str, Any]:
@@ -241,7 +242,7 @@ class TiaOnlineService:
         }
 
     def watch_table_list(self) -> Dict[str, Any]:
-        group = self.manager.plc_software.PlcWatchAndForceTableGroup
+        group = self.manager.plc_software.WatchAndForceTableGroup
         return {
             "watch_tables": [
                 {"name": str(table.Name), "consistent": bool(table.IsConsistent)}
@@ -261,7 +262,7 @@ class TiaOnlineService:
 
         output_path = os.path.abspath(output_path)
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
-        group = self.manager.plc_software.PlcWatchAndForceTableGroup
+        group = self.manager.plc_software.WatchAndForceTableGroup
         kind = str(table_kind).lower()
         if kind == "watch":
             table = group.WatchTables.Find(table_name)
@@ -300,7 +301,7 @@ class TiaOnlineService:
         from System.IO import FileInfo
         from Siemens.Engineering import ImportOptions
 
-        group = self.manager.plc_software.PlcWatchAndForceTableGroup
+        group = self.manager.plc_software.WatchAndForceTableGroup
         kind = str(table_kind).lower()
         target = group.WatchTables if kind == "watch" else group.ForceTables if kind == "force" else None
         if target is None:
@@ -321,6 +322,8 @@ class TiaOnlineService:
             "online_state": self.status()["online_state"],
             "target": str(getattr(target, "Name", target)),
             "configuration": self._configuration_snapshot(provider.Configuration),
+            # TIA supplies the actual choices only inside the download callback.
+            "user_management_policy": {"when_requested": _KEEP_ONLINE_USERS, "on_failure": "abort"},
         }
 
     @staticmethod
@@ -360,12 +363,14 @@ class TiaOnlineService:
         *,
         download_scope: str,
         confirmation: str,
-        stop_before: bool = True,
-        start_after: bool = True,
+        stop_before: bool = False,
+        start_after: bool = False,
         **selection,
     ) -> Dict[str, Any]:
         if confirmation != "DOWNLOAD_TO_PLC":
             raise RuntimeError("Set confirmation='DOWNLOAD_TO_PLC' to execute.")
+        if type(stop_before) is not bool or type(start_after) is not bool:
+            raise ValueError("Expected explicit boolean stop/start options")
         from Siemens.Engineering.Download import (
             DownloadConfigurationDelegate,
             DownloadOptions,
@@ -384,14 +389,20 @@ class TiaOnlineService:
         if options is None:
             raise ValueError("Unsupported download_scope.")
         callback_log: List[Dict[str, Any]] = []
+        policy_error = None
 
         def pre_callback(configuration):
+            nonlocal policy_error
             import System
 
+            if policy_error:
+                raise RuntimeError(policy_error)
             name = configuration.GetType().Name
             handled = False
             chosen = None
             available = []
+            prop = None
+            reason = None
             try:
                 prop = configuration.GetType().GetProperty("CurrentSelection")
                 if prop is not None:
@@ -403,7 +414,27 @@ class TiaOnlineService:
                 "download pre-callback",
                 {"type": name, "available": available, "scope": scope},
             )
-            if name == "StopModules":
+            # Keep the entire online user database. Keeping passwords alone can
+            # still add/remove users and change permissions. Never try a fallback.
+            user_management = "UserManagement" in name or any("UserManagement" in v for v in available)
+            if user_management:
+                if name != "UserManagementDownload":
+                    reason = "unrecognized user management callback"
+                elif prop is None or _KEEP_ONLINE_USERS not in available:
+                    reason = "required selection unavailable"
+                else:
+                    try:
+                        selection_value = System.Enum.Parse(prop.PropertyType, _KEEP_ONLINE_USERS)
+                        prop.SetValue(configuration, selection_value, None)
+                        # KeepOnlineUserManagementData has enum value zero in V20.
+                        if prop.GetValue(configuration, None) == selection_value:
+                            chosen = _KEEP_ONLINE_USERS
+                            handled = True
+                        else:
+                            reason = "selection readback mismatch"
+                    except Exception as exc:
+                        reason = f"selection or readback failed ({type(exc).__name__})"
+            elif name == "StopModules":
                 handled = self._set_enum_property(
                     configuration,
                     "CurrentSelection",
@@ -430,36 +461,29 @@ class TiaOnlineService:
                 handled = True
                 chosen = "Checked=True"
             else:
-                # Prefer concrete actions; keep NoAction last. Try/except inside setter.
-                candidates = [
-                    "Overwrite",
-                    "ConsistentDownload",
-                    "DownloadAllBlocks",
-                    "ContinueDownloading",
-                    "AcceptAll",
-                    "StopAll",
-                    "StartModule",
-                    "Load",
-                    "NoAction",
-                ]
-                handled = self._set_enum_property(
-                    configuration,
-                    "CurrentSelection",
-                    candidates,
+                reason = "unsupported download prompt"
+            if not handled:
+                policy_error = f"Unhandled download configuration: {name} available={available}"
+            entry = {"type": name, "handled": handled, "chosen": chosen, "available": available}
+            if reason and user_management:
+                policy_error = (
+                    f"Download blocked: {name} requires {_KEEP_ONLINE_USERS}, {reason}. "
+                    f"No alternative is allowed. available={available}"
                 )
-                chosen = "generic"
+                entry["policy_error"] = policy_error
+            callback_log.append({"phase": "pre", **entry})
             self._record_download_event(
                 "pre_callback_done",
-                "download pre-callback handled",
-                {"type": name, "handled": handled, "chosen": chosen, "available": available},
+                "download pre-callback handled" if handled else "download pre-callback blocked",
+                entry,
             )
-            callback_log.append(
-                {"phase": "pre", "type": name, "handled": handled, "chosen": chosen, "available": available}
-            )
-            if not handled:
-                raise RuntimeError(f"Unhandled download configuration: {name} available={available}")
+            if policy_error:
+                raise RuntimeError(policy_error)
 
         def post_callback(configuration):
+            nonlocal policy_error
+            if policy_error:
+                raise RuntimeError(policy_error)
             name = configuration.GetType().Name
             handled = False
             if name == "StartModules":
@@ -475,7 +499,8 @@ class TiaOnlineService:
             )
             callback_log.append({"phase": "post", "type": name, "handled": handled})
             if not handled:
-                raise RuntimeError(f"Unhandled post-download configuration: {name}")
+                policy_error = f"Unhandled post-download configuration: {name}"
+                raise RuntimeError(policy_error)
 
         self._record_download_event(
             "before",
@@ -489,12 +514,17 @@ class TiaOnlineService:
                 DownloadConfigurationDelegate(post_callback),
                 options,
             )
+            if policy_error:
+                raise RuntimeError(policy_error)
         except Exception as exc:
             self._record_download_event(
                 "exception",
                 "DownloadProvider.Download raised",
                 {"scope": scope, "error": str(exc), "callbacks": callback_log},
             )
+            # Openness can replace the callback error with "Error when executing delegate".
+            if policy_error and str(exc) != policy_error:
+                raise RuntimeError(policy_error) from exc
             raise
         self._record_download_event(
             "finished",

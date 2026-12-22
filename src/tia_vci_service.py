@@ -28,6 +28,16 @@ class VciMappingInfo:
     members: Optional[List[str]] = None
 
 
+class _SelectedPaths(set):
+    """Narrow candidate comparisons without weakening the VCI equivalence check."""
+    def __init__(self, paths):
+        from src.tia_vci_connect_blocks import _path_tail_key
+        super().__init__(paths)
+        self.by_tail = {}
+        for path in self:
+            self.by_tail.setdefault(_path_tail_key(path), []).append(path)
+
+
 class TiaVciService:
     """High-level VCI adapter for SuperPLC.
 
@@ -760,14 +770,21 @@ class TiaVciService:
             return False, "VCI 状态未知，拒绝自动导入"
         return True, "safe_for_workspace_to_project"
 
-    def _sync_workspace_mapping(self, mapping: Any, local_path: Path, direction: str, force: bool = False) -> tuple[bool, Any, str]:
+    def _sync_workspace_mapping(self, mapping: Any, local_path: Path, direction: str, force: bool = False, *, current_check=None) -> tuple[bool, Any, str]:
         ok, types, error = self._load_vci_types()
         if not ok:
             return False, error, "load_vci_types"
         service_ok, status_service, service_error = self._get_individual_status_service(mapping)
         if not service_ok:
             return False, service_error, "GetService<IndividualObjectSynchronizationStatus>"
-        before_status = self._refresh_compare_status(status_service)
+        # Only a fresh check made on this exact V20 handle, in the same
+        # synchronous loop iteration. Never reuse a dry-run or a previous item.
+        if (direction == "push" and not force and status_service is mapping
+                and current_check is not None and current_check[0] is mapping
+                and current_check[1].get("ok") and not current_check[1].get("status_update_warning")):
+            before_status = current_check[1]["compare"]
+        else:
+            before_status = self._refresh_compare_status(status_service)
         if direction == "pull":
             pull_plan = self._classify_pull_status(before_status, force=force)
             if pull_plan.get("classification") == "equal" and not force:
@@ -785,9 +802,15 @@ class TiaVciService:
             return False, {"reason": reason, "before_status": before_status}, "status_guard"
         mode = types["SynchronizationMode"].ProjectToWorkspace if direction == "pull" else types["SynchronizationMode"].WorkspaceToProject
         try:
+            t0 = time.monotonic()
             result = status_service.Synchronize(mode)
+            t1 = time.monotonic()
+            after_status = self._refresh_compare_status(status_service)
+            t2 = time.monotonic()
             api_name = "MappedObject.Synchronize" if service_error == "MappedObject" else "IndividualObjectSynchronizationStatus.Synchronize"
-            return True, {"result": result, "before_status": before_status, "after_status": self._refresh_compare_status(status_service), "local_path": str(local_path)}, f"{api_name}({direction})"
+            return True, {"result": result, "before_status": before_status, "after_status": after_status,
+                          "synchronize_ms": round((t1-t0)*1000), "readback_ms": round((t2-t1)*1000),
+                          "local_path": str(local_path)}, f"{api_name}({direction})"
         except Exception as exc:
             api_name = "MappedObject.Synchronize" if service_error == "MappedObject" else "IndividualObjectSynchronizationStatus.Synchronize"
             return False, {"error": str(exc), "before_status": before_status}, f"{api_name}({direction})"
@@ -872,7 +895,7 @@ class TiaVciService:
                 keys.add(self._mapping_path_relative_to_root(local_path, str(path)).casefold())
             except Exception:
                 keys.add(self._normalize_relative_workspace_path(str(path)).casefold())
-        return keys
+        return _SelectedPaths(keys)
 
     def _mapping_in_rel_filter(self, local_path: Path, mapping: Any, rel_filter: Optional[set[str]]) -> bool:
         if not rel_filter:
@@ -885,17 +908,24 @@ class TiaVciService:
             return False
         if rel.casefold() in rel_filter:
             return True
-        return any(vci_paths_equivalent(rel, req, local_path) for req in rel_filter)
+        candidates = rel_filter
+        if isinstance(rel_filter, _SelectedPaths):
+            from src.tia_vci_connect_blocks import _path_tail_key
+            candidates = rel_filter.by_tail.get(_path_tail_key(rel), ())
+        return any(vci_paths_equivalent(rel, req, local_path) for req in candidates)
 
-    def _try_save_project(self) -> Tuple[bool, str]:
-        project = getattr(self.manager, "project", None) if self.manager is not None else None
-        if project is None:
-            return False, "no project"
-        try:
-            project.Save()
-            return True, ""
-        except Exception as exc:
-            return False, str(exc)
+    def _finish_push(self, compile_after):
+        """Legacy single/batch push: run the compiler without its implicit save."""
+        result = None
+        if compile_after:
+            try:
+                result = self.manager.compile_plc(save_project=False)
+            except Exception as exc:
+                result = {"status": "failed", "error": str(exc), "messages": []}
+            if not isinstance(result, dict) or not compile_result_ok(result):
+                return "pushed_compile_failed", result, {"ok": False, "skipped": True}
+        saved = self._save_project()
+        return ("pushed" if saved.get("ok") else "pushed_save_failed"), result, saved
 
     def _compare_is_equal(self, status_payload: Dict[str, Any]) -> bool:
         state = str(status_payload.get("compare_state") or "")
@@ -970,11 +1000,11 @@ class TiaVciService:
                 "error": service_error,
             })
             return result
-        try:
-            status_service.UpdateStatus()
-        except Exception as exc:
-            result["status_update_warning"] = str(exc)
-        compare = self._compare_status_payload(status_service)
+        # V20 MappedObject exposes GetStatus directly. Only a failed optional
+        # refresh invalidates this iteration's check for immediate reuse.
+        compare = self._refresh_compare_status(status_service)
+        if "status_update_warning" in compare:
+            result["status_update_warning"] = compare.pop("status_update_warning")
         result["compare"] = compare
         if not compare.get("ok"):
             result.update({
@@ -1859,26 +1889,8 @@ class TiaVciService:
             ok, value, method = self._sync_workspace_mapping(target, resolved_path, direction="push", force=False)
             sync_attempts.append({"target": target_label, "method": method, "ok": ok, "detail": value if ok else None, "error": str(value) if not ok and value is not None else ""})
             if ok:
-                compile_result: Any = None
-                push_status = "pushed"
-                save_result = self._save_project()
-                if not save_result.get("ok"):
-                    push_status = "pushed_save_failed"
-                if compile and save_result.get("ok"):
-                    try:
-                        compile_result = self.manager.compile_plc()
-                        if not compile_result_ok(compile_result):
-                            push_status = "pushed_compile_failed"
-                    except Exception as exc:
-                        compile_result = {"status": "failed", "error": str(exc), "messages": []}
-                        push_status = "pushed_compile_failed"
-                post_compile_save_result = self._save_project() if compile and save_result.get("ok") else None
-                if (
-                    push_status == "pushed"
-                    and post_compile_save_result is not None
-                    and not post_compile_save_result.get("ok")
-                ):
-                    push_status = "pushed_save_failed"
+                push_status, compile_result, save_result = self._finish_push(compile)
+                post_compile_save_result = save_result if compile else None
                 manifest_path = self._write_manifest(resolved_path, {
                     "workspace_name": workspace_name,
                     "mapping_name": mapping_name,
@@ -1926,6 +1938,99 @@ class TiaVciService:
             **plan,
         }
 
+    def _existing_scope(self, workspace_name, local, paths):
+        """A targeted operation needs one bound workspace, not a second inventory.
+
+        Never cache a status, mapping handle, or permission between calls. The
+        caller stays on the serialized TIA lane and runs the real preflight.
+        """
+        if not paths or not local.is_dir():
+            return None
+        for root in self._vci_root_candidates():
+            ws = self._find_named(self._workspace_collection(root.get("object")), workspace_name)
+            if ws is None:
+                continue
+            actual = self._workspace_root_path(ws)
+            if not actual or Path(actual).resolve() != local:
+                raise ValueError("VCI workspace RootPath is missing or differs from local_path")
+            source = str(root.get("source") or "")
+            summary = dict(status="ok", workspace_name=workspace_name, project_name=self._project_name(),
+                           mapping_name=self.DEFAULT_MAPPING_NAME, local_path=str(local), workspace_found=True,
+                           selected_root=source, created_workspace=False, created_mapping=False,
+                           tia_workspace_found=True, tia_workspace_created=False, tia_mapping_created=False,
+                           mapping_skipped=True, mapping_found=False, tia_mapping_found=False,
+                           backend_mode="real_vci", vci_available=True, attempts=[], warnings=[],
+                           target_object_name="", manifest_path=str(local / "manifest.json"),
+                           root_scan=None, mode="bound_paths")
+            return root, ws, summary
+        return None
+
+    def _select_live(self, collection, local, paths, rel_filter):
+        """Use indexed block paths only as hints. Require exact live identity and path.
+        Legacy adapters and aliases fall back as a whole before any synchronization.
+        """
+        from src.mcp_session_guard import is_disposed
+
+        if paths and len(rel_filter or ()) == len(paths):
+            try:
+                names = [Path(p).stem for p in paths]
+                if (all(Path(p).suffix.lower() == ".scl" for p in paths)
+                        and len({n.casefold() for n in names}) == len(names)
+                        and callable(getattr(collection, "Find", None))):
+                    count = int(collection.Count)
+                    blocks = self.manager._project_service._blocks_at(names)
+                    selected = []
+                    for path, name in zip(paths, names):
+                        block = blocks[name]
+                        mapping = collection.Find(block)
+                        if mapping is None or str(block.Name) != name:
+                            break
+                        linked = self._get_first_attr(mapping, ["EngineeringObject", "LinkedProjectObject"])
+                        if linked is None:
+                            break
+                        # Some Openness builds return an IEngineeringObject view
+                        # without a typed Name property. Still require equality.
+                        linked_name = getattr(linked, "Name", None)
+                        if linked_name is None and callable(getattr(linked, "GetAttribute", None)):
+                            linked_name = linked.GetAttribute("Name")
+                        if str(linked_name) != name or (linked != block and not (
+                                callable(getattr(linked, "Equals", None)) and linked.Equals(block))):
+                            break
+                        actual = self._mapping_path_relative_to_root(local, self._relative_workspace_path(mapping))
+                        expected = self._mapping_path_relative_to_root(local, path)
+                        if not actual or actual.casefold() != expected.casefold():
+                            break
+                        selected.append(mapping)
+                    if len(selected) == len(paths) and count == int(collection.Count) and count >= len(selected):
+                        return selected, count - len(selected), "indexed_find"
+            except Exception as exc:
+                if is_disposed(exc):
+                    raise
+        mappings = list(self._iter_collection(collection))
+        def possible(mapping):
+            if not rel_filter:
+                return True
+            # Cheap V20 rejection only. Never accept a mapping on the leaf alone.
+            if not getattr(mapping, "RelativeWorkspacePath", None):
+                leaf = str(getattr(mapping, "FileNameWithoutExtension", "") or "").strip().casefold()
+                if leaf and leaf not in leaves:
+                    return False
+            return self._mapping_in_rel_filter(local, mapping, rel_filter)
+        leaves = {part for p in (rel_filter or ()) for part in (Path(p).name, Path(p).stem)}
+        selected = [m for m in mappings if possible(m)]
+        return selected, len(mappings) - len(selected), "enumerated"
+
+    def _scope_snapshot(self, local, paths, dry_run):
+        if not dry_run or not paths:
+            return self._local_file_snapshot(local)
+        snapshot = {}
+        for path in paths:
+            rel = self._mapping_path_relative_to_root(local, path)
+            p = self._mapping_local_file(local, rel)
+            if p.is_file():
+                snapshot[p.relative_to(local).as_posix()] = p.stat().st_mtime_ns
+        return snapshot
+
     def pull_workspace_changed(
         self,
         workspace_name: Optional[str] = None,
@@ -1945,12 +2050,12 @@ class TiaVciService:
         """
         workspace_name = str(workspace_name or self.DEFAULT_WORKSPACE_NAME).strip()
         resolved_path = self._resolve_local_path(local_path)
-        ensure = self.ensure_workspace(
-            workspace_name,
-            self.DEFAULT_MAPPING_NAME,
-            str(resolved_path),
-            create_if_missing=False,
-        )
+        started_lookup = time.monotonic()
+        scope = self._existing_scope(workspace_name, resolved_path, relative_paths)
+        if scope and not dry_run and not (resolved_path / ".vci").is_dir():
+            self._ensure_vci_export_format_config(resolved_path)
+        ensure = scope[2] if scope else self.ensure_workspace(
+            workspace_name, self.DEFAULT_MAPPING_NAME, str(resolved_path), create_if_missing=False)
         rel_filter = self._build_rel_filter(resolved_path, relative_paths)
 
         report_name = "last_pull_changed_dry_run.json" if dry_run else "last_pull_changed.json"
@@ -1972,21 +2077,18 @@ class TiaVciService:
         items: List[Dict[str, Any]] = []
         workspace = None
         selected_root = ""
-        before_files = self._local_file_snapshot(resolved_path)
-
-        for root in self._vci_root_candidates():
-            collection = self._workspace_collection(root.get("object"))
-            workspace = self._find_named(collection, workspace_name)
+        before_files = self._scope_snapshot(resolved_path, relative_paths, dry_run)
+        selection = "missing"
+        lookup_ms = None
+        for root in ([scope[0]] if scope else self._vci_root_candidates()):
+            workspace = scope[1] if scope else self._find_named(self._workspace_collection(root.get("object")), workspace_name)
             if workspace is None:
                 continue
             selected_root = str(root.get("source") or "")
             sync_collection = self._workspace_sync_collection(workspace)
-            sync_objects = list(self._iter_collection(sync_collection))
-            selected = [
-                obj for obj in sync_objects
-                if self._mapping_in_rel_filter(resolved_path, obj, rel_filter)
-            ]
-            counts["skipped_filtered"] = len(sync_objects) - len(selected)
+            selected, counts["skipped_filtered"], selection = self._select_live(
+                sync_collection, resolved_path, relative_paths, rel_filter)
+            lookup_ms = round((time.monotonic() - started_lookup) * 1000)
 
             for index, sync_object in enumerate(selected, start=1):
                 item_started = time.monotonic()
@@ -2047,7 +2149,7 @@ class TiaVciService:
                 })
             break
 
-        after_files = self._local_file_snapshot(resolved_path)
+        after_files = self._scope_snapshot(resolved_path, relative_paths, dry_run)
         changed_files = self._changed_files(before_files, after_files)
         blocked = (
             counts["skipped_local_changed"]
@@ -2081,6 +2183,7 @@ class TiaVciService:
             "changed_file_count": len(changed_files),
             "report_path": str(report_path),
             "ensure": ensure,
+            "selection": selection, "lookup_ms": lookup_ms,
             **counts,
             "items": items,
         }
@@ -2114,6 +2217,7 @@ class TiaVciService:
         relative_paths: Optional[List[str]] = None,
         save_project: bool = True,
         auto_detect: bool = False,
+        _in_transaction: bool = False,
     ) -> Dict[str, Any]:
         """Preflight and incrementally push all selected VCI mappings.
 
@@ -2127,7 +2231,7 @@ class TiaVciService:
         Dry-run performs real local-file validation and VCI comparison without
         calling Synchronize. Non-dry-run skips compare-equal mappings unless
         force=true, saves the project after imports, and writes an incremental
-        report after every mapping so a long TIA operation remains observable.
+        report on completion. Transaction callers return results directly.
         """
         from src.vci_dirty_tracker import DirtyTracker
 
@@ -2151,10 +2255,12 @@ class TiaVciService:
                 relative_paths = list(dirty["dirty"])
             else:
                 dirty["fallback"] = "full_compare (seeds the baseline)"
-        ensure = self.ensure_workspace(workspace_name, self.DEFAULT_MAPPING_NAME, str(resolved_path), create_if_missing=False)
+        started_lookup = time.monotonic()
+        scope = self._existing_scope(workspace_name, resolved_path, relative_paths)
+        if _in_transaction and not scope:
+            return dict(status="failed", workspace_found=False, items=[], error="Bound VCI workspace not found")
+        ensure = scope[2] if scope else self.ensure_workspace(workspace_name, self.DEFAULT_MAPPING_NAME, str(resolved_path), create_if_missing=False)
         rel_filter = self._build_rel_filter(resolved_path, relative_paths)
-        if not dry_run and save_project:
-            self._try_save_project()
 
         report_name = "last_push_all_dry_run.json" if dry_run else "last_push_all.json"
         report_path = resolved_path / "reports" / report_name
@@ -2163,18 +2269,15 @@ class TiaVciService:
         pushed = failed = skipped_equal = skipped_filtered = planned = 0
         items: List[Dict[str, Any]] = []
         workspace = None
-        for root in self._vci_root_candidates():
-            collection = self._workspace_collection(root.get("object"))
-            workspace = self._find_named(collection, workspace_name)
+        selection = "missing"
+        lookup_ms = None
+        for root in ([scope[0]] if scope else self._vci_root_candidates()):
+            workspace = scope[1] if scope else self._find_named(self._workspace_collection(root.get("object")), workspace_name)
             if workspace is None:
                 continue
             mc = self._workspace_sync_collection(workspace)
-            mappings = list(self._iter_collection(mc))
-            selected = [
-                mapping for mapping in mappings
-                if self._mapping_in_rel_filter(resolved_path, mapping, rel_filter)
-            ]
-            skipped_filtered = len(mappings) - len(selected)
+            selected, skipped_filtered, selection = self._select_live(mc, resolved_path, relative_paths, rel_filter)
+            lookup_ms = round((time.monotonic() - started_lookup) * 1000)
 
             for index, mapping in enumerate(selected, start=1):
                 item_started = time.monotonic()
@@ -2210,19 +2313,6 @@ class TiaVciService:
                         item["status"] = "blocked"
                     item["duration_seconds"] = round(time.monotonic() - item_started, 3)
                     items.append(item)
-                    self._write_json(report_path, {
-                        "status": "running_dry_run",
-                        "workspace_name": workspace_name,
-                        "local_path": str(resolved_path),
-                        "started_at": started_at,
-                        "current_index": index,
-                        "total_selected": len(selected),
-                        "planned": planned,
-                        "failed": failed,
-                        "skipped_equal": skipped_equal,
-                        "skipped_filtered": skipped_filtered,
-                        "items": items,
-                    })
                     continue
 
                 classification = str(preflight.get("classification") or "")
@@ -2231,19 +2321,6 @@ class TiaVciService:
                     item["status"] = "up_to_date"
                     item["duration_seconds"] = round(time.monotonic() - item_started, 3)
                     items.append(item)
-                    self._write_json(report_path, {
-                        "status": "running",
-                        "workspace_name": workspace_name,
-                        "local_path": str(resolved_path),
-                        "started_at": started_at,
-                        "current_index": index,
-                        "total_selected": len(selected),
-                        "pushed": pushed,
-                        "failed": failed,
-                        "skipped_equal": skipped_equal,
-                        "skipped_filtered": skipped_filtered,
-                        "items": items,
-                    })
                     continue
 
                 force_can_bypass = force and classification == "conflict"
@@ -2252,24 +2329,18 @@ class TiaVciService:
                     item["status"] = "blocked"
                     item["duration_seconds"] = round(time.monotonic() - item_started, 3)
                     items.append(item)
-                    self._write_json(report_path, {
-                        "status": "running_with_errors",
-                        "workspace_name": workspace_name,
-                        "local_path": str(resolved_path),
-                        "started_at": started_at,
-                        "current_index": index,
-                        "total_selected": len(selected),
-                        "pushed": pushed,
-                        "failed": failed,
-                        "skipped_equal": skipped_equal,
-                        "skipped_filtered": skipped_filtered,
-                        "items": items,
-                    })
                     continue
 
+                preflight_ms = round((time.monotonic() - item_started)*1000)
                 ok, value, method = self._sync_workspace_mapping(
                     mapping, resolved_path, direction="push", force=force,
+                    current_check=(mapping, preflight) if _in_transaction and not save_project else None,
                 )
+                item["preflight_ms"] = preflight_ms
+                if ok and isinstance(value, dict):
+                    for key in ("synchronize_ms", "readback_ms"):
+                        if key in value:
+                            item[key] = value[key]
                 if ok:
                     pushed += 1
                     item.update({"status": "pushed", "method": method, "sync_detail": value})
@@ -2278,46 +2349,20 @@ class TiaVciService:
                     item.update({"status": "failed", "method": method, "error": str(value)[:1000]})
                 item["duration_seconds"] = round(time.monotonic() - item_started, 3)
                 items.append(item)
-                self._write_json(report_path, {
-                    "status": "running" if failed == 0 else "running_with_errors",
-                    "workspace_name": workspace_name,
-                    "local_path": str(resolved_path),
-                    "started_at": started_at,
-                    "current_index": index,
-                    "total_selected": len(selected),
-                    "pushed": pushed,
-                    "failed": failed,
-                    "skipped_equal": skipped_equal,
-                    "skipped_filtered": skipped_filtered,
-                    "items": items,
-                })
             break
 
         save_result: Any = None
         compile_result: Any = None
         post_compile_save_result: Any = None
-        if not dry_run and pushed > 0 and save_project:
-            save_result = self._save_project()
-            if not save_result.get("ok"):
-                failed += 1
-
-        if not dry_run and compile_after and save_project and failed == 0 and pushed > 0:
-            try:
-                compile_result = self.manager.compile_plc()
-            except Exception as exc:
-                compile_result = {"status": "failed", "error": str(exc)}
-            post_compile_save_result = self._save_project()
-
         if workspace is None:
             status = "failed"
         elif dry_run:
             status = "dry_run"
         elif failed > 0:
             status = "partial"
-        elif compile_result is not None and not compile_result_ok(compile_result):
-            status = "pushed_compile_failed"
-        elif post_compile_save_result is not None and not post_compile_save_result.get("ok"):
-            status = "pushed_save_failed"
+        elif save_project and pushed:
+            status, compile_result, save_result = self._finish_push(compile_after)
+            post_compile_save_result = save_result if compile_after else None
         else:
             status = "pushed"
 
@@ -2338,12 +2383,16 @@ class TiaVciService:
             "finished_at": datetime.now().isoformat(timespec="seconds"),
             "duration_seconds": round(time.monotonic() - started, 3),
             "report_path": str(report_path),
-            "items": items[:500],
+            "items": items if _in_transaction else items[:500],
             "ensure": ensure,
+            "selection": selection, "lookup_ms": lookup_ms,
             "save_result": save_result,
             "compile_result": compile_result,
             "post_compile_save_result": post_compile_save_result,
         }
+        if _in_transaction:
+            result.pop("report_path", None)
+            return result
         result["baseline"] = self._update_dirty_baseline(
             tracker, items, dirty,
             # Pushed files count as synced only once the project is saved; inside a

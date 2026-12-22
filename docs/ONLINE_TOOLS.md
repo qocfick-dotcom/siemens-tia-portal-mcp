@@ -22,10 +22,27 @@ Watch/force table import defaults to `dry_run=true`.
 - Run `superplc_upload_preview` before `superplc_upload_apply`.
 - Station upload execution requires `confirmation="UPLOAD_STATION_TO_PROJECT"`.
 
+### Preserving CPU users
+
+`superplc_download_preview` reports the intended `user_management_policy`.
+TIA supplies the actual configuration during download. If TIA requests
+`UserManagementDownload`, SuperPLC selects only `KeepOnlineUserManagementData`
+and verifies `CurrentSelection` before returning from the callback. Missing,
+rejected, or unverifiable selections abort the operation. There is no fallback
+to updating roles while retaining passwords or resetting users to the project.
+
+Check the download result and its `callbacks` list separately. A successful
+selection appears as `handled=true` and `chosen=KeepOnlineUserManagementData`.
+An absent callback means TIA did not ask for this selection. Preview and
+callback records alone cannot verify the CPU account database.
+
+### Other download and upload controls
+
 Download and upload callbacks fail closed when TIA Portal requests an unknown choice.
-Passwords are intentionally not accepted through MCP payloads. PLC STOP/START is handled
-only as part of an explicitly confirmed download callback; the public Openness API does not
-provide a verified standalone operating-state command.
+MCP payloads do not accept passwords. `stop_before` and `start_after` default to
+`false`. Each requires its own explicit authorization. A download alone grants
+neither. Verify the final result. If the outcome is unknown, inspect the original
+event and actual state before taking further action.
 
 ## Public API boundary
 

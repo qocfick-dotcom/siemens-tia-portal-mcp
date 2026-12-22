@@ -235,8 +235,30 @@ class TiaManager:
     def hmi_list_connections(self):
         return self._hmi_service.list_connections()
 
-    def hmi_export_tag_table(self, tag_table_name: str, output_path: str):
-        return self._hmi_service.export_tag_table(tag_table_name, output_path)
+    def hmi_export_tag_table(self, tag_table_name: str, output_path: str, **kwargs):
+        return self._hmi_service.export_tag_table(tag_table_name, output_path, **kwargs)
+
+    def hmi_export_connection(self, **kwargs):
+        return self._hmi_service.export_connection(**kwargs)
+
+    def hmi_import_connection(self, **kwargs):
+        return self._hmi_service.import_connection(**kwargs)
+
+    def hmi_generate_layout(self, **kwargs):
+        from src.hmi.layout import generate_layout
+        return generate_layout(**kwargs)
+
+    def hmi_replace_screen(self, **kwargs):
+        return self._hmi_service.replace_screen(**kwargs)
+
+    def hmi_organize_folders(self, **kwargs):
+        return self._hmi_service.organize_folders(**kwargs)
+
+    def hmi_save_project(self):
+        if self.project is None:
+            raise RuntimeError("No project is open")
+        self.project.Save()
+        return {"saved": True, "project_path": str(self.project.Path)}
 
     def hmi_import_tag_table(self, tag_table_name: str, input_path: str, **kwargs):
         return self._hmi_service.import_tag_table(tag_table_name, input_path, **kwargs)
@@ -345,6 +367,9 @@ class TiaManager:
 
     def compile_plc(self, **kwargs):
         return self._transform_service.compile_plc(**kwargs)
+
+    def compile_for_transaction(self):
+        return self._transform_service.compile_plc(save_project=False, diagnostics_only=True)
 
     def online_configuration(self):
         return self._online_service.configuration()
@@ -532,60 +557,40 @@ class TiaManager:
     def retrieve_project(self, *args, **kwargs):
         return self._lifecycle_service.retrieve_project(*args, **kwargs)
 
-    def _reload_hw_service(self) -> None:
-        """Pick up on-disk fixes to tia_hw_service without restarting MCP."""
-        import importlib
-        import src.tia_hw_service as hw_mod
-
-        importlib.reload(hw_mod)
-        self._hw_service = hw_mod.TiaHwService(self)
-
     def hw_list(self, *args, **kwargs):
-        self._reload_hw_service()
         return self._hw_service.list_hardware(*args, **kwargs)
 
     def hw_read_device(self, *args, **kwargs):
-        self._reload_hw_service()
         return self._hw_service.read_device(*args, **kwargs)
 
     def hw_catalog_search(self, *args, **kwargs):
-        self._reload_hw_service()
         return self._hw_service.catalog_search(*args, **kwargs)
 
     def hw_create_device(self, *args, **kwargs):
-        self._reload_hw_service()
         return self._hw_service.create_device(*args, **kwargs)
 
     def hw_set_attributes(self, *args, **kwargs):
-        self._reload_hw_service()
         return self._hw_service.set_attributes(*args, **kwargs)
 
     def hw_delete_device(self, *args, **kwargs):
-        self._reload_hw_service()
         return self._hw_service.delete_device(*args, **kwargs)
 
     def hw_set_module_start_address(self, *args, **kwargs):
-        self._reload_hw_service()
         return self._hw_service.set_module_start_address(*args, **kwargs)
 
     def hw_assign_io_system(self, *args, **kwargs):
-        self._reload_hw_service()
         return self._hw_service.assign_io_system(*args, **kwargs)
 
     def hw_plug_module(self, *args, **kwargs):
-        self._reload_hw_service()
         return self._hw_service.plug_module(*args, **kwargs)
 
     def hw_read_module_addresses(self, *args, **kwargs):
-        self._reload_hw_service()
         return self._hw_service.read_module_addresses(*args, **kwargs)
 
     def hw_list_profidrive_identifiers(self, *args, **kwargs):
-        self._reload_hw_service()
         return self._hw_service.list_profidrive_identifiers(*args, **kwargs)
 
     def hw_rename_gsd_dap(self, *args, **kwargs):
-        self._reload_hw_service()
         return self._hw_service.rename_gsd_dap(*args, **kwargs)
 
     def vci_push_workspace_all(self, *args, **kwargs):

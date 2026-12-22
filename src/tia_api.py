@@ -96,12 +96,20 @@ class TiaApiFacade:
         )
         return state.to_dict()
 
-    def api_status(self):
+    def api_status(self, *, include_tree_preview: bool = True):
+        if type(include_tree_preview) is not bool:
+            return self._api_response(False, "status", error="include_tree_preview must be a boolean.")
+        if not include_tree_preview:
+            # Always query the actual TIA binding. Skip only the optional inventory.
+            return self._api_response(True, "status", connection=self.connection_snapshot(),
+                                      project_tree_preview="", tree_preview_included=False)
         return self._api_response(
             True,
             "status",
             connection=self.connection_snapshot(),
-            project_tree_preview=(self.manager.get_project_tree()[:4000] if self.manager.connected else ""),
+            project_tree_preview=(self.manager._project_service.get_project_tree(limit=4000)
+                                  if self.manager.connected and hasattr(self.manager, "_project_service")
+                                  else self.manager.get_project_tree()[:4000] if self.manager.connected else ""),
         )
 
     def _online_call(self, action: str, method, **payload):
@@ -142,7 +150,15 @@ class TiaApiFacade:
 
     def api_download_apply(self, **payload):
         clean = {key: value for key, value in payload.items() if value not in (None, "")}
-        return self._online_call("download_apply", self.manager.download_apply, **clean)
+        reply = self._online_call("download_apply", self.manager.download_apply, **clean)
+        if reply.get("ok"):
+            result = reply["data"]["result"]
+            state = str(result.get("result_state", "") if isinstance(result, dict) else "")
+            if state.lower() not in {"success", "warning", "successwithwarnings"}:
+                return self._api_response(False, "download_apply", result=result, error=dict(
+                    code="DOWNLOAD.UNVERIFIED", category="verification", outcome="unknown",
+                    message=f"Download state {state or 'missing'}. Check device and event before any further action."))
+        return reply
 
     def api_upload_preview(self, **payload):
         return self._online_call("upload_preview", self.manager.upload_preview, **payload)
@@ -374,14 +390,21 @@ class TiaApiFacade:
         return self._build_schema_context(language, operation=operation, block_name=block_name)
 
     def api_read_block(self, target_blocks):
-        result = self.manager.read_block(target_blocks)
+        service = getattr(self.manager, "_project_service", None)
+        if service is not None and hasattr(service, "read_block_details"):
+            result, languages = service.read_block_details(target_blocks)
+        else:
+            result, languages = self.manager.read_block(target_blocks), {}
         if isinstance(target_blocks, list):
             targets = [str(x) for x in target_blocks]
         elif isinstance(target_blocks, str) and "," in target_blocks:
             targets = [x.strip() for x in target_blocks.split(",") if x.strip()]
         else:
             targets = [str(target_blocks)]
-        schema_contexts = [self._block_schema_context(target, operation="read_block") for target in targets if target]
+        schema_contexts = [
+            self._build_schema_context(languages[t.strip()], operation="read_block", block_name=t)
+            if t.strip() in languages else self._block_schema_context(t, operation="read_block")
+            for t in targets if t]
         artifact = self._api_artifact("block_read", result, target=targets)
         return self._api_response(True, "read_block", target=targets, artifact=artifact, schema_contexts=schema_contexts)
 
@@ -1006,9 +1029,15 @@ class TiaApiFacade:
         artifact = self._api_artifact("patch_result", result, block_name=block_name, network_index=network_index, mode=mode)
         return self._api_response(ok, "patch_lad_network", block_name=block_name, network_index=network_index, mode=mode, artifact=artifact, schema_context=schema_context)
 
-    def api_compile(self, max_messages: int = 500):
+    def api_compile(self, max_messages: int = 500, *, warmup_for=None):
         try:
-            result = self.manager.compile_plc(max_messages=max_messages)
+            if warmup_for is not None:
+                if not getattr(self.manager, "shared_broker", False):
+                    raise RuntimeError("Offline preparation requires the shared broker")
+                result = self.manager.compile_plc(max_messages=max_messages, save_project=False, diagnostics_only=True)
+                result["warmup"] = True
+            else:
+                result = self.manager.compile_plc(max_messages=max_messages)
             ok = compile_result_ok(result)
             error = None
             if not ok:
@@ -1354,7 +1383,7 @@ class TiaApiFacade:
         "ext_vci_fix_mappings": ("vci_fix_mappings", ("workspace_name", "items", "dry_run", "confirmation")),
         "ext_vci_initialize_status": ("vci_initialize_status", ("workspace_name", "local_path", "relative_paths", "dry_run", "confirmation")),
         "ext_vci_rebuild_workspace": ("vci_rebuild_workspace", ("workspace_name", "local_path", "dry_run", "confirmation", "initialize_unknown")),
-        "ext_change_transaction": ("change_transaction", ("workspace_name", "local_path", "relative_paths", "dry_run", "confirmation", "compile", "backup", "use_transaction", "force", "auto_detect")),
+        "ext_change_transaction": ("change_transaction", ("workspace_name", "local_path", "relative_paths", "dry_run", "confirmation", "compile", "backup", "use_transaction", "force", "auto_detect", "expected_digest")),
         "ext_vci_dirty_files": ("vci_dirty_files", ("local_path",)),
         "ext_vci_prepare_edit": ("vci_prepare_edit", ("workspace_name", "local_path", "block_names", "relative_paths", "dry_run")),
         "ext_fingerprint": ("fingerprint", ("address", "mode_name", "pc_interface_name", "pc_interface_number", "save_path", "compare_with")),
@@ -1364,35 +1393,26 @@ class TiaApiFacade:
         "rolled_back", "changed_unverified", "applied_compile_failed", "applied_save_failed", "attention",
     }
 
-    def _reload_engineering_ext(self):
-        """Pick up on-disk fixes to tia_engineering_ext without restarting MCP (like the HW service)."""
-        current = getattr(self.manager, "_engineering_ext", None)
-        if current is None or not hasattr(self.manager, "_project_service"):
-            return current
-        try:
-            import importlib
-
-            import src.tia_engineering_ext as ext_mod
-
-            ext_mod = importlib.reload(ext_mod)
-            self.manager._engineering_ext = ext_mod.TiaEngineeringExtService(self.manager)
-        except Exception:
-            pass  # keep the loaded version if the file on disk is broken
-        return self.manager._engineering_ext
-
     def api_extension(self, action: str, payload: dict):
         method_name, allowed = self._EXTENSION_ACTIONS[action]
         kwargs = {key: payload[key] for key in allowed if key in payload and payload[key] is not None}
         try:
-            ext = self._reload_engineering_ext()
+            ext = self.manager._engineering_ext
             if ext is None:
                 raise RuntimeError("engineering extension service is not initialized")
             result = getattr(ext, method_name)(**kwargs)
             status = str(result.get("status", "")) if isinstance(result, dict) else ""
             ok = status not in self._EXTENSION_FAILED_STATES
+            error = None if ok else (result.get("error") if isinstance(result, dict) else None) or status
+            if action == "ext_change_transaction":
+                ok = status in {"dry_run_ok","applied","nothing_to_push"}
+                if not ok and status not in {"confirmation_required","validation_failed","preflight_failed","rolled_back"}:
+                    error = dict(code="TRANSACTION."+str(status or "unknown").upper(),category="verification",
+                                 message=error or "Unrecognized transaction result",
+                                 outcome="unknown" if status not in {"applied_compile_failed","partial"} else "partial")
             return self._api_response(
                 ok, action, result=self._strip_invalid_unicode(result),
-                error=None if ok else (result.get("error") if isinstance(result, dict) else None) or status,
+                error=error,
             )
         except Exception as e:
             return self._api_response(False, action, error=self._safe_error_message(e), result={"status": "failed"})
@@ -1407,8 +1427,15 @@ class TiaApiFacade:
         if normalized_action in self._EXTENSION_ACTIONS:
             return self.api_extension(normalized_action, payload)
 
+        if normalized_action in {"hmi_export_connection", "hmi_import_connection", "hmi_generate_layout", "hmi_save_project", "hmi_replace_screen", "hmi_organize_folders"}:
+            try:
+                result = getattr(self.manager, normalized_action)(**payload)
+                return self._api_response(True, normalized_action, result=result)
+            except Exception as exc:
+                return self._api_response(False, normalized_action, error=self._safe_error_message(exc))
+
         if normalized_action == "status":
-            return self.api_status()
+            return self.api_status(include_tree_preview=payload.get("include_tree_preview", True))
         if normalized_action == "connect":
             return self.api_connect(
                 target_pid=payload.get("target_pid"),
@@ -1666,7 +1693,7 @@ class TiaApiFacade:
                 max_messages = int(max_messages)
             except (TypeError, ValueError):
                 max_messages = 500
-            return self.api_compile(max_messages=max_messages)
+            return self.api_compile(max_messages=max_messages, warmup_for=payload.get("warmup_for"))
         if normalized_action == "pipeline":
             return self.api_read_analyze_patch_compile(
                 payload.get("block_name"),

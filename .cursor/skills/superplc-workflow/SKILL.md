@@ -65,11 +65,9 @@ Each project (Cursor workspace) follows:
 
 ### Program + Verify
 
-1. Read `project/vci.yaml` for `local_path`.
-2. `superplc_ensure_vci_workspace` → `superplc_vci_pull`.
-3. Edit `PLC/` using `tia-plc-offline-editor` skill.
-4. `superplc_vci_push` (dry-run → apply) → `superplc_compile`.
-5. Run `06_verify/checklist.yaml` items; record in `06_verify/gap_report.md`.
+Use superplc-program and superplc-vci-sync for scoped edits. Reuse existing mappings.
+
+For acceptance run `06_verify/checklist.yaml` items; record in `06_verify/gap_report.md`.
 
 ## DEMO01 Template Conventions
 
@@ -88,18 +86,18 @@ Before creating any `.py`:
 3. Prefer existing MCP, then platform shared tools, then parameterize a near-match.
 4. Put station differences in project YAML/manifest; do not create `opXX_*.py`.
 
-Fixed routes: scoped VCI push → `superplc_vci_push_workspace_all(relative_paths=...)`; HMI IO text build → `<PLC_TOOLS_DIR>/plc_tool.py hmi-text-build`; HMI text apply → `superplc_hmi_write_text_list`; HMI discrete-alarm ID text → `superplc_hmi_sync_alarms_from_plc(discrete_alarm_texts=..., dry_run=true)`; IO XML patch → `plc_tool.py io-xml-patch`; schematic dump/scan → `plc_tool.py schematic-scan`; schematic IO extract/crosswalk → `plc_tool.py schematic-io`; project script gate → `plc_tool.py tool-audit --strict`; VCI preflight → `<PLC_TOOLS_DIR>/verify_vci_ready.py`.
+Fixed routes: scoped VCI push → `superplc_change_transaction(workspace_name, local_path, relative_paths, dry_run=false)`; HMI IO text build → `<PLC_TOOLS_DIR>/plc_tool.py hmi-text-build`; HMI text apply → `superplc_hmi_write_text_list`; HMI discrete-alarm ID text → `superplc_hmi_sync_alarms_from_plc(discrete_alarm_texts=..., dry_run=true)`; IO XML patch → `plc_tool.py io-xml-patch`; schematic dump/scan → `plc_tool.py schematic-scan`; schematic IO extract/crosswalk → `plc_tool.py schematic-io`; project script gate → `plc_tool.py tool-audit --strict`; VCI preflight → `<PLC_TOOLS_DIR>/verify_vci_ready.py`.
 
 After adding or changing project Python, run the strict audit. Allow only time-bounded entries from `project/tool_exceptions.yaml`; do not use a permanent wildcard exception.
 
 ## Core MCP Tool Routes
 
-- Status: `superplc_status`
+- First binding only: `superplc_session`
 - Connection: `superplc_scan_processes`, `superplc_connect`
 - Project: `superplc_clone_project`, `superplc_open_project`, `superplc_close_project`, `superplc_archive_project`, `superplc_retrieve_project`
 - Hardware: `superplc_hw_list`, `superplc_hw_read_device`, `superplc_hw_catalog_search`, `superplc_hw_create_device`, `superplc_hw_set_attributes`
 - Inspect: `superplc_project_tree`, `superplc_read_block`, `superplc_read_tag_table`
-- VCI: `superplc_vci_status`, `superplc_ensure_vci_workspace`, `superplc_vci_pull`, `superplc_vci_push`
+- VCI: `superplc_vci_status`, `superplc_ensure_vci_workspace`, `superplc_vci_pull`, `superplc_change_transaction`
 - Build: `superplc_compile`
 
 All VCI calls need `local_path` from `project/vci.yaml`.

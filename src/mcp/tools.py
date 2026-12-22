@@ -8,8 +8,39 @@ from typing import Any, Dict, List, Optional
 from src.mcp.schemas import DEFAULT_TOOL_SPECS, ToolSpec, artifact, base_response
 
 
+# Positive list only. Low danger does not imply read-only (save, disconnect, export).
+READ_ONLY_TOOLS = frozenset({
+    "superplc_status", "superplc_project_tree", "superplc_read_block", "superplc_read_tag_table", "superplc_read_hmi", "superplc_xref", "superplc_unused_tags",
+    "superplc_hw_read_device", "superplc_hw_read_module_addresses", "superplc_hw_list_profidrive_identifiers",
+    "superplc_hmi_list", "superplc_hmi_status", "superplc_hmi_list_screens", "superplc_hmi_list_screen_templates", "superplc_hmi_list_tags",
+    "superplc_hmi_list_connections", "superplc_hmi_list_text_lists", "superplc_hmi_transfer_status",
+    "superplc_online_status", "superplc_online_configuration", "superplc_watch_table_list", "superplc_vci_status", "superplc_vci_dirty_files",
+    "superplc_s7_status", "superplc_s7_catalog_status", "superplc_s7_read", "superplc_s7_read_many", "superplc_s7_poll",
+    "superplc_opcua_status", "superplc_opcua_read", "superplc_opcua_read_many", "superplc_opcua_poll",
+})
+
+_OPERATION_NOTES = {
+    "superplc_change_transaction": "普通同步只调一次。明确路径、dry_run=false 即执行，内置预检、编译、保存和回比。",
+    "superplc_vci_prepare_edit": "会更新工作区文件。仅用于编辑准备，查询差异用 compare。conflict/blocked 时保护本地修改。",
+    "superplc_download_apply": "核对 download_preview、设备身份和装载范围。V18 先断开工程联机并复核 Offline。未授权不启停。未知回调停止。",
+    "superplc_upload_apply": "先核对 upload_preview 与明确的上传授权。未知回调停止。",
+    "superplc_hmi_transfer_apply": "限已支持的 V18 Classic KTP900 以太网软件传输。先核对能力、预览、IP 和阻断项，使用本次短效令牌。禁止 OS 更新及恢复出厂。",
+    "superplc_s7_write_apply": "核对精确白名单和预览。禁止输入区，输出逐项授权。用单次令牌并回读。",
+    "superplc_opcua_write_apply": "核对白名单和预览，使用单次令牌并回读，只有 Good 数据有效。",
+    "superplc_s7_connect": "仅限隔离工程网，核实地址、机架和槽。禁止猜偏移或读优化 DB。输入区禁写，输出需逐项许可。",
+    "superplc_opcua_connect": "默认安全端点。精确信任证书指纹，密码仅经 password_env。无安全策略仅限明确授权的隔离调试。",
+}
+
+
 class SuperPLCMCPTools:
     ACTIVE_TOOLS = {
+        'superplc_hmi_export_connection',
+        'superplc_hmi_import_connection',
+        'superplc_hmi_generate_layout',
+        'superplc_hmi_save_project',
+        'superplc_hmi_replace_screen',
+        'superplc_hmi_organize_folders',
+
         "superplc_status",
         "superplc_scan_processes",
         "superplc_connect",
@@ -162,7 +193,8 @@ class SuperPLCMCPTools:
         return [
             {
                 "name": spec.name,
-                "description": spec.description,
+                "description": (spec.description + " " + _OPERATION_NOTES.get(spec.name, "")).rstrip(),
+                "annotations": {"readOnlyHint": spec.name in READ_ONLY_TOOLS},
                 "inputSchema": spec.input_schema,
                 "metadata": {
                     "danger_level": spec.danger_level,
@@ -291,6 +323,7 @@ class SuperPLCMCPTools:
 
     def _ensure_connected(self, name: str) -> Optional[Dict[str, Any]]:
         no_connection_tools = {
+            "superplc_hmi_generate_layout",
             "superplc_status",
             "superplc_vci_dirty_files",
             "superplc_scan_processes",
@@ -350,6 +383,11 @@ class SuperPLCMCPTools:
         }
 
         hmi_only_tools = {
+            "superplc_hmi_organize_folders",
+            "superplc_hmi_replace_screen",
+            "superplc_hmi_export_connection",
+            "superplc_hmi_import_connection",
+            "superplc_hmi_save_project",
             "superplc_read_hmi",
             "superplc_hmi_status",
             "superplc_hmi_list_screens",
@@ -359,6 +397,7 @@ class SuperPLCMCPTools:
             "superplc_hmi_export_screen_template",
             "superplc_hmi_import_screen_template",
             "superplc_hmi_list_tags",
+            "superplc_hmi_list_text_lists",
             "superplc_hmi_list_connections",
             "superplc_hmi_export_tag_table",
             "superplc_hmi_import_tag_table",
@@ -394,6 +433,8 @@ class SuperPLCMCPTools:
 
         if self._manager_has_live_plc():
             return None
+        if name in READ_ONLY_TOOLS:
+            return base_response(False, name, error="No active PLC binding. Check superplc_status. Query did not reconnect.")
         connection = self._connection_snapshot()
         if connection.get("plc_connected"):
             mgr = self.tia_manager
@@ -419,6 +460,11 @@ class SuperPLCMCPTools:
     def _ensure_offline_for_mutation(self, name: str, arguments: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Block offline-engineering writes unless OnlineProvider is exactly Offline."""
         always_check = {
+            "superplc_hmi_compile",
+            "superplc_hmi_import_screen",
+            "superplc_hmi_import_tag_table",
+            "superplc_hmi_import_text_list",
+            "superplc_hmi_save_project",
             "superplc_compile",
             "superplc_ensure_vci_workspace",
             "superplc_vci_update_workspace",
@@ -426,6 +472,9 @@ class SuperPLCMCPTools:
             "superplc_vci_connect_blocks",
         }
         dry_run_default_true = {
+            "superplc_hmi_organize_folders",
+            "superplc_hmi_replace_screen",
+            "superplc_hmi_import_connection",
             "superplc_vci_push",
             "superplc_vci_push_workspace_all",
             "superplc_vci_pull_workspace_changed",
@@ -486,6 +535,8 @@ class SuperPLCMCPTools:
             return base_response(False, name, error="SuperPLC runtime is not initialized")
         if bool(getattr(mgr, "hmi_connected", False)) and getattr(mgr, "hmi_software", None) is not None:
             return None
+        if name in READ_ONLY_TOOLS:
+            return base_response(False, name, error="No active Classic HMI binding. Check superplc_hmi_list before an explicit hmi_connect.")
         try:
             devices = [
                 d for d in mgr.hmi_list_devices().get("devices", [])
@@ -522,6 +573,7 @@ class SuperPLCMCPTools:
 
     def _require_vci_local_path(self, name: str, arguments: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         vci_tools = {
+            "superplc_vci_dirty_files",
             "superplc_vci_status",
             "superplc_ensure_vci_workspace",
             "superplc_vci_pull",
@@ -568,6 +620,15 @@ class SuperPLCMCPTools:
         if spec is None:
             return base_response(False, name, error=f"unknown tool: {name}")
 
+        if name in READ_ONLY_TOOLS:
+            unexpected = arguments.keys() - spec.input_schema.get("properties", {}).keys()
+            if name == "superplc_read_block":
+                unexpected -= {"block_name", "blocks"}
+            elif name == "superplc_read_tag_table":
+                unexpected -= {"tag_table_name", "tag_tables"}
+            if unexpected:
+                return base_response(False, name, error=f"Unexpected query arguments: {sorted(unexpected)}")
+
         boundary_blocked = self._ensure_connection_boundary(name, arguments)
         if boundary_blocked is not None:
             return boundary_blocked
@@ -585,7 +646,9 @@ class SuperPLCMCPTools:
             return offline_blocked
 
         if name == "superplc_status":
-            return self.tia_manager.dispatch_api("status", {})
+            if type(arguments.get("include_tree_preview", True)) is not bool:
+                return base_response(False, name, error="include_tree_preview must be a boolean.")
+            return self.tia_manager.dispatch_api("status", arguments)
 
         if name == "superplc_scan_processes":
             try:
@@ -886,6 +949,9 @@ class SuperPLCMCPTools:
                 "tag_table_name": arguments.get("tag_table_name"),
                 "limit": arguments.get("limit", 500),
             })
+
+        if name in {'superplc_hmi_import_connection', 'superplc_hmi_save_project', 'superplc_hmi_generate_layout', 'superplc_hmi_export_connection', 'superplc_hmi_replace_screen', 'superplc_hmi_organize_folders'}:
+            return self.tia_manager.dispatch_api(name[len("superplc_"):], dict(arguments))
 
         if name == "superplc_hmi_list_connections":
             return self.tia_manager.dispatch_api("hmi_list_connections", {})

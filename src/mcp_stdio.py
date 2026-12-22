@@ -11,6 +11,7 @@ import traceback
 from concurrent.futures import Future, TimeoutError
 from typing import Any, Dict, Optional
 
+from src.mcp.scheduler import Scheduler
 from src.mcp.errors import ErrorDescriptor, classify_error
 from src.mcp.observability import EventRecorder, bind_event, get_event_recorder
 
@@ -112,6 +113,9 @@ class MCPStdioLoop:
         tool_timeout_seconds: float = 120.0,
         event_recorder: Optional[EventRecorder] = None,
         server_version: str = "",
+        relay=None,
+        service_health=None,
+        generation=lambda: None,
     ):
         self.protocol = protocol
         self.tool_handler = tool_handler
@@ -120,15 +124,18 @@ class MCPStdioLoop:
         env_default = os.environ.get("SUPERPLC_TOOL_TIMEOUT_SECONDS", "").strip()
         self.tool_timeout_seconds = float(env_default or tool_timeout_seconds or 120.0)
         self._write_lock = threading.Lock()
-        self._active_lock = threading.Lock()
-        self._active_future = None
-        self._active_tool = ""
-        self._active_started_at = 0.0
+        self._relay = relay
+        self._service_health = service_health
+        if relay is not None:
+            # A stdio client owns no CLR thread, Openness handle or event journal.
+            return
+        self.server_version = server_version
         self._started_at = time.monotonic()
         self._event_recorder = event_recorder or get_event_recorder(server_version=server_version)
         # Siemens requires callback-based operations such as DownloadProvider.Download
         # to execute on an STA thread; otherwise its delegates may never be delivered.
         self._executor = StaSingleThreadExecutor()
+        self.scheduler = Scheduler(self._executor, self._invoke_tool, generation)
 
     def _sanitize_unicode(self, value: Any) -> Any:
         if isinstance(value, str):
@@ -176,61 +183,27 @@ class MCPStdioLoop:
                 self._log_stderr(f"Ignoring invalid {env_name}={configured!r}")
         return self._LONG_TOOL_TIMEOUTS.get(name, self.tool_timeout_seconds)
 
-    def _clear_active_future(self, future) -> None:
-        with self._active_lock:
-            if self._active_future is future:
-                self._active_future = None
-                self._active_tool = ""
-                self._active_started_at = 0.0
-
     def _invoke_tool(self, event_id: str, name: str, arguments: Dict[str, Any]):
         with bind_event(event_id):
             return self.tool_handler(name, arguments)
 
-    def _submit_tool(self, event_id: str, name: str, arguments: Dict[str, Any]):
-        with self._active_lock:
-            if self._active_future is not None and not self._active_future.done():
-                return None, {
-                    "ok": False,
-                    "status": "busy",
-                    "active_tool": self._active_tool,
-                    "active_for_seconds": round(max(0.0, time.monotonic() - self._active_started_at), 1),
-                    "message": (
-                        "SuperPLC is still executing the previous TIA Portal operation. "
-                        "Do not retry writes or compile until it finishes or the MCP server is restarted."
-                    ),
-                }
-            future = self._executor.submit(self._invoke_tool, event_id, name, arguments)
-            self._active_future = future
-            self._active_tool = name
-            self._active_started_at = time.monotonic()
-        # Register callback outside the lock. Fast tools may already be done, and
-        # concurrent.futures invokes done callbacks synchronously — holding
-        # threading.Lock here deadlocks with _clear_active_future.
-        future.add_done_callback(self._clear_active_future)
-        return future, None
-
     def _health_snapshot(self) -> Dict[str, Any]:
-        with self._active_lock:
-            active = self._active_future is not None and not self._active_future.done()
-            active_tool = self._active_tool if active else ""
-            active_for = round(max(0.0, time.monotonic() - self._active_started_at), 1) if active else 0.0
+        active = self.scheduler.snapshot()
         telemetry = self._event_recorder.health()
         healthy = self._executor.is_alive and not bool(telemetry.get("last_error"))
         return {
             "ok": healthy,
             "status": "healthy" if healthy else "degraded",
+            "status_options": {"include_tree_preview": True},
             "uptime_seconds": round(max(0.0, time.monotonic() - self._started_at), 1),
             "sta_worker": {
                 "alive": self._executor.is_alive,
                 "apartment_state": self._executor.apartment_state,
             },
-            "active_operation": {
-                "active": active,
-                "tool": active_tool,
-                "active_for_seconds": active_for,
-            },
+            "active_operation": active,
+            "server_version": self.server_version,
             "telemetry": telemetry,
+            **({"service": self._service_health()} if self._service_health else {}),
         }
 
     @staticmethod
@@ -247,12 +220,18 @@ class MCPStdioLoop:
             result["data"] = data
         return descriptor
 
-    def _handle_tool_call(self, request_id: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+    def _handle_tool_call(
+        self, request_id: Any, params: Dict[str, Any], *, deferred=False, background=False
+    ) -> Dict[str, Any]:
         name = str(params.get("name") or params.get("tool") or params.get("tool_name") or "").strip()
         arguments = params.get("arguments") or params.get("input") or {}
         if not isinstance(arguments, dict):
             arguments = {}
         timeout_seconds = self._timeout_for_tool(name)
+        meta = params.get("_meta")
+        wait = meta.get("superplc/wait_ms") if isinstance(meta, dict) else None
+        if type(wait) is int and wait > 0:
+            timeout_seconds = min(timeout_seconds, wait / 1000)
         event_id = self._event_recorder.new_event_id()
         started_at = time.monotonic()
         self._event_recorder.record(
@@ -264,7 +243,14 @@ class MCPStdioLoop:
             arguments=arguments,
         )
         try:
-            future, busy = self._submit_tool(event_id, name, arguments)
+            future, busy = self.scheduler.submit(
+                event_id,
+                name,
+                arguments,
+                deferred=deferred,
+                background=background,
+                timeout_seconds=timeout_seconds,
+            )
             if busy is not None:
                 descriptor = classify_error(busy.get("message") or "operation busy", tool_name=name)
                 busy["event_id"] = event_id
@@ -284,7 +270,38 @@ class MCPStdioLoop:
                     "id": request_id,
                     "result": {"content": [{"type": "text", "text": text}], "isError": True},
                 }
-            result = future.result(timeout=timeout_seconds)
+            # Async admission is explicit. Account for completion exactly once.
+            if deferred:
+
+                def finish_async(f):
+                    row = self.scheduler.jobs.query(event_id, "")
+                    if row:
+                        self._event_recorder.record(
+                            "tool.call.finished",
+                            tool=name,
+                            event_id=event_id,
+                            ok=row["state"] == "succeeded",
+                            error_code=row.get("error_code", ""),
+                            duration_ms=row["duration_ms"],
+                            queue_ms=row["queue_ms"],
+                            execution_ms=row["execution_ms"],
+                            lane=row["lane"],
+                        )
+
+                future.add_done_callback(finish_async)
+                accepted = dict(ok=True, action="submit", status="accepted", event_id=event_id, tool=name)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "result": {"content": [{"type": "text", "text": json.dumps(accepted)}], "isError": False},
+                }
+            try:
+                result = future.result(timeout=timeout_seconds)
+            except TimeoutError as exc:
+                # A tool can itself raise TimeoutError. It is not a pending STA job.
+                if future.done() and future.exception() is exc:
+                    raise RuntimeError(f"Tool raised a timeout: {exc}") from exc
+                raise
             is_error = bool(isinstance(result, dict) and not result.get("ok", True))
             error_code = ""
             if isinstance(result, dict):
@@ -298,8 +315,10 @@ class MCPStdioLoop:
                 "content": [{"type": "text", "text": text}],
                 "isError": is_error,
             }
+            job = self.scheduler.jobs.query(event_id, "") or {}
             self._event_recorder.record(
                 "tool.call.finished",
+                lane=job.get("lane"), queue_ms=job.get("queue_ms"), execution_ms=job.get("execution_ms"),
                 event_id=event_id,
                 tool=name,
                 duration_ms=round((time.monotonic() - started_at) * 1000, 1),
@@ -310,9 +329,8 @@ class MCPStdioLoop:
         except TimeoutError:
             message = (
                 f"Tool execution timed out after {timeout_seconds:g}s: {name}. "
-                "The underlying TIA Portal COM call is still tracked as active. "
-                "Further tool calls will return busy immediately until it finishes; "
-                "restart this MCP server only if TIA Portal itself is no longer progressing."
+                "Execution is still tracked. Check superplc_job with the original event_id. "
+                "Do not repeat the command."
             )
             self._log_stderr(message)
             descriptor = classify_error(message, tool_name=name)
@@ -571,6 +589,8 @@ class MCPStdioLoop:
             self._log_stderr(f"Ignoring notification/null-id request: {method}")
             return None
 
+        if self._relay is not None:
+            return self._relay(request)
         proto_response = self.protocol.handle(request)
         if proto_response is not None:
             return proto_response

@@ -85,8 +85,23 @@ class TiaConnectionService:
                 visible_pids = [str(p.Id) for p in processes]
                 return False, f"❌ 进程锁定失败：底层 API (V{target_version}) 无法抓取到您选择的进程 [PID: {target_pid}]。\n当前可见PID: {visible_pids}。\n可能进程已关闭，或者该进程不属于当前版本。"
 
+            if getattr(self.manager, "shared_broker", False):
+                from src.mcp_session_guard import foreign_sessions
+                handover = getattr(self.manager, "expected_handover", None)
+                if handover:
+                    from src.mcp_handover import identity, matches_project
+                    if (identity(target_pid) != handover["target"] or
+                            not matches_project(target_process.ProjectPath, handover["project_file"])):
+                        return False, "交接目标已变化，未附加。"
+                other_clients = foreign_sessions(target_process)
+                if other_clients:
+                    return False, (
+                        f"TIA PID {target_pid} 已有 Openness 客户端 {other_clients}。"
+                        "请先核实原会话任务已结束并释放连接，未重复附加。"
+                    )
             try:
                 self.manager.portal = target_process.Attach()
+                self.manager._current_connect_pid = int(target_process.Id)
                 self.manager._connection_mode = "attach"
                 self.manager._owned_portal = False
             except Exception as attach_err:

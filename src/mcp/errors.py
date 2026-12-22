@@ -56,12 +56,16 @@ class MCPConnectionError(MCPError):
 
 
 _MUTATING_MARKERS = (
+    "_transaction",
     "_apply",
     "_push",
     "_import",
     "_write",
     "_create",
     "_delete",
+    "_replace",
+    "_organize_folders",
+    "_save_project",
     "_set_",
     "_plug_",
     "_compile",
@@ -132,7 +136,7 @@ def classify_error(error: Any, *, tool_name: str = "") -> ErrorDescriptor:
                 {"tool": "superplc_connect", "note": "Attach to the same TIA PID before retrying."},
             ),
         )
-    if "busy" in lowered or "still executing" in lowered:
+    if ("busy" in lowered or "still executing" in lowered) and "timed out" not in lowered:
         return _descriptor(
             "OPERATION.BUSY",
             message,
@@ -148,6 +152,16 @@ def classify_error(error: Any, *, tool_name: str = "") -> ErrorDescriptor:
             outcome="pending",
             next_actions=({"tool": "health", "note": "Do not retry while the operation remains active."},),
         )
+    if "not found" in lowered or "找不到" in lowered:
+        return _descriptor("RESOURCE.NOT_FOUND",message,"resource",outcome=unknown_outcome)
+    if "已连接到" in message or "未连接到" in message or "no active plc binding" in lowered:
+        return _descriptor("SESSION.BINDING_REQUIRED",message,"stale_context")
+    if "preflight_failed" in lowered or "preflight failed" in lowered:
+        return _descriptor("VALIDATION.PREFLIGHT_FAILED",message,"validation")
+    if "changed_unverified" in lowered or "verification failed" in lowered:
+        return _descriptor("OPERATION.UNVERIFIED",message,"verification",outcome="unknown")
+    if "blocked by default" in lowered or "not trusted" in lowered:
+        return _descriptor("SAFETY.DENIED",message,"safety")
     if "confirmation" in lowered or "confirm=true" in lowered:
         return _descriptor("SAFETY.CONFIRMATION_REQUIRED", message, "safety")
     if "not connected" in lowered or "no tia project" in lowered or "no plc project" in lowered:

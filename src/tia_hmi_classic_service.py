@@ -59,6 +59,10 @@ class TiaHmiClassicService:
             return list(value)
         except Exception:
             pass
+        try:
+            return [value[i] for i in range(int(value.Count))]
+        except Exception:
+            pass
         for attr in ("Items", "Screens", "Tags", "Connections", "TagTables", "Folders", "TextLists"):
             try:
                 nested = getattr(value, attr, None)
@@ -158,12 +162,89 @@ class TiaHmiClassicService:
         screen_folder = getattr(target, "ScreenFolder", None)
         if screen_folder is None:
             raise RuntimeError("HmiTarget.ScreenFolder not available.")
-        for sname, screen, folder in self._walk_screen_folders(screen_folder):
-            if sname == name:
-                return screen, folder
+        matches = [(screen, folder) for sname, screen, folder in
+                   self._walk_screen_folders(screen_folder) if sname == name]
+        if len(matches) > 1:
+            raise RuntimeError(f"Screen '{name}' is ambiguous across folders.")
+        if matches:
+            return matches[0]
         raise RuntimeError(f"Screen '{name}' not found on Classic HMI.")
 
-    def _resolve_tag_table(self, target: Any, tag_table_name: Optional[str] = None, *, tag_folder: Optional[str] = None) -> Any:
+    @staticmethod
+    def _folder_parts(path: str) -> List[str]:
+        if not isinstance(path, str):
+            raise ValueError("Folder path must be a string")
+        if path == "":
+            return []
+        parts = path.replace("\\", "/").split("/")
+        if any(not p or p != p.strip() or p in {".", ".."} or
+               any(c in p for c in ':*?\"<>|') or any(ord(c) < 32 for c in p)
+               for p in parts):
+            raise ValueError("Use a relative folder path with nonempty literal names")
+        return parts
+
+    def _walk_folders(self, root: Any, prefix: str = ""):
+        yield prefix, root
+        for folder in self._iter_collection(getattr(root, "Folders", None)):
+            name = self._safe_str(folder.Name)
+            yield from self._walk_folders(folder, f"{prefix}/{name}".strip("/"))
+
+    def _exact_folder(self, root: Any, path: str) -> Any:
+        current = root
+        for part in self._folder_parts(path):
+            found = [f for f in self._iter_collection(getattr(current, "Folders", None))
+                     if self._safe_str(f.Name) == part]
+            if len(found) != 1:
+                raise RuntimeError(f"HMI folder path missing or ambiguous: {path} (at {part})")
+            current = found[0]
+        return current
+
+    def organize_folders(self, kind: str = "screens", paths: Optional[List[str]] = None,
+                         *, dry_run: bool = True) -> Dict[str, Any]:
+        """Inspect or explicitly create relative nested folders; never move objects."""
+        if kind not in {"screens", "tags"}:
+            raise ValueError("kind must be screens or tags")
+        target = self._require_classic_target()
+        root = getattr(target, "ScreenFolder" if kind == "screens" else "TagFolder")
+        requested = paths or []
+        if not isinstance(requested, list):
+            raise ValueError("paths must be a list")
+        # Validate every path before the first Create call.
+        expanded = set()
+        for path in requested:
+            parts = self._folder_parts(path)
+            expanded.update("/".join(parts[:n]) for n in range(1, len(parts) + 1))
+        known = {p: folder for p, folder in self._walk_folders(root)}
+        missing = sorted(expanded - set(known), key=lambda p: (p.count("/"), p))
+        created = []
+        if not dry_run:
+            for path in missing:
+                parent, _, name = path.rpartition("/")
+                try:
+                    known[path] = known[parent].Folders.Create(name)
+                    created.append(path)
+                    # Persist each bounded structural change, even if a later one fails.
+                    self._project().Save()
+                except Exception as exc:
+                    raise RuntimeError(f"Folder creation stopped at {path}; created={created}; {exc}") from exc
+            for path in expanded:
+                self._exact_folder(root, path)
+        rows = []
+        for path, folder in self._walk_folders(root):
+            row = {"path": path}
+            if kind == "screens":
+                row["screens"] = [self._safe_str(s.Name) for s in
+                                  self._iter_collection(getattr(folder, "Screens", None))]
+            else:
+                row["tables"] = [{"name": self._safe_str(t.Name),
+                                  "tag_count": len(self._iter_collection(t.Tags))}
+                                 for t in self._iter_collection(getattr(folder, "TagTables", None))]
+            rows.append(row)
+        return {"status": "preview" if dry_run else "verified", "kind": kind,
+                "dry_run": dry_run, "missing": missing, "created": created,
+                "folders": rows, "saved": bool(created)}
+
+    def _resolve_tag_folder(self, target: Any, tag_folder: Optional[str] = None) -> Any:
         tag_folder_root = getattr(target, "TagFolder", None)
         if tag_folder_root is None:
             raise RuntimeError("HmiTarget.TagFolder not available.")
@@ -181,6 +262,11 @@ class TiaHmiClassicService:
                 if nxt is None:
                     raise RuntimeError(f"HMI tag folder not found: {folder_path} (missing {part})")
                 current = nxt
+        return current
+
+    def _resolve_tag_table(self, target: Any, tag_table_name: Optional[str] = None, *, tag_folder: Optional[str] = None) -> Any:
+        current = self._resolve_tag_folder(target, tag_folder)
+        folder_path = tag_folder or ""
         requested = self._sanitize_openness_text(tag_table_name)
         tables = getattr(current, "TagTables", None)
         if tables is None:
@@ -322,11 +408,13 @@ class TiaHmiClassicService:
     def list_screens(self, *, limit: int = 200) -> Dict[str, Any]:
         target = self._require_classic_target()
         rows: List[Dict[str, Any]] = []
+        paths = [(folder, path) for path, folder in self._walk_folders(target.ScreenFolder)]
         for name, screen, folder in self._walk_screen_folders(getattr(target, "ScreenFolder")):
             rows.append(
                 {
                     "name": name,
                     "folder": self._safe_str(getattr(folder, "Name", "")),
+                    "folder_path": next((path for obj, path in paths if obj == folder), ""),
                     "type": self._safe_str(type(screen)),
                 }
             )
@@ -380,21 +468,7 @@ class TiaHmiClassicService:
         if not src.is_absolute() or not src.is_file():
             raise FileNotFoundError(f"input_path must be an existing absolute file: {src}")
 
-        screen_folder = getattr(target, "ScreenFolder", None)
-        folder = screen_folder
-        if screen_folder_name:
-            requested = self._sanitize_openness_text(screen_folder_name)
-            found = None
-            for fname, _, fobj in self._walk_screen_folders(screen_folder):
-                if self._sanitize_openness_text(getattr(fobj, "Name", "")) == requested:
-                    found = fobj
-                    break
-            if found is None and hasattr(screen_folder, "Folders"):
-                try:
-                    found = screen_folder.Folders.Find(requested)
-                except Exception:
-                    found = None
-            folder = found or screen_folder
+        folder = self._exact_folder(target.ScreenFolder, screen_folder_name or "")
 
         screens = getattr(folder, "Screens", None)
         if screens is None or not hasattr(screens, "Import"):
@@ -408,6 +482,82 @@ class TiaHmiClassicService:
             "override": bool(override),
             "import_result": self._safe_str(imported),
         }
+
+    def replace_screen(self, screen_name: str, input_path: str, backup_path: str,
+                       *, dry_run: bool = True,
+                       target_folder_path: Optional[str] = None) -> Dict[str, Any]:
+        """Explicit same-name replacement, backed up before Delete+Import.
+
+        This is not a transaction. If TIA disposes the session during import,
+        the exported backup and last saved project remain the recovery sources.
+        """
+        import xml.etree.ElementTree as ET
+        import tempfile
+        import System
+        from Siemens.Engineering import ExportOptions, ImportOptions
+
+        src, backup = Path(input_path), Path(backup_path)
+        if not src.is_absolute() or not src.is_file():
+            raise ValueError("input_path must be an existing absolute XML file")
+        if not backup.is_absolute() or backup.resolve() == src.resolve() or backup.exists():
+            raise ValueError("backup_path must be a new absolute file, distinct from input_path")
+        root = ET.parse(src).getroot()
+        screens = root.findall("Hmi.Screen.Screen")
+        if len(screens) != 1 or len([e for e in root if e.tag.startswith("Hmi.")]) != 1:
+            raise ValueError("Replacement XML must contain exactly one screen")
+        replacement = screens[0]
+        if replacement.findtext("AttributeList/Name") != screen_name:
+            raise ValueError("Replacement name differs from requested screen_name")
+        target = self._require_classic_target()
+        current, folder = self._find_screen(target, screen_name)
+        destination = folder if target_folder_path is None else self._exact_folder(
+            target.ScreenFolder, target_folder_path)
+        number = int(replacement.findtext("AttributeList/Number"))
+        def exported_number(screen):
+            # Classic XML's Number is not a public Screen.Number property.
+            with tempfile.TemporaryDirectory(prefix="hmi_screen_readback_") as temp:
+                path = Path(temp) / "screen.xml"
+                screen.Export(System.IO.FileInfo(str(path)), ExportOptions.WithDefaults)
+                return int(ET.parse(path).findtext("Hmi.Screen.Screen/AttributeList/Number"))
+
+        if exported_number(current) != number:
+            raise ValueError("Screen number must be preserved during replacement")
+        for handler in replacement.iter("Hmi.Event.FunctionListEventHandler"):
+            if len(handler.findall("ObjectList/Hmi.Event.FunctionListEntry")) > 16:
+                raise ValueError("Basic event list exceeds 16 functions")
+        result = {"screen_name": screen_name, "screen_number": number,
+                  "folder": str(folder.Name), "input_path": str(src),
+                  "backup_path": str(backup), "dry_run": bool(dry_run),
+                  "target_folder_path": target_folder_path}
+        if dry_run:
+            return {"status": "preview", **result}
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        current.Export(System.IO.FileInfo(str(backup)), ExportOptions.WithDefaults)
+        # Save the recoverable baseline before the destructive half of replacement.
+        self._project().Save()
+        current.Delete()
+        try:
+            destination.Screens.Import(System.IO.FileInfo(str(src)), getattr(ImportOptions, "None"))
+            readback, readback_folder = self._find_screen(target, screen_name)
+            if readback_folder != destination:
+                raise RuntimeError("Replacement readback folder mismatch")
+            if exported_number(readback) != number:
+                raise RuntimeError("Replacement readback number mismatch")
+        except Exception as exc:
+            restored = False
+            rollback_error = ""
+            try:
+                exists = any(name == screen_name for name, _, _ in self._walk_screen_folders(target.ScreenFolder))
+                if not exists:
+                    folder.Screens.Import(System.IO.FileInfo(str(backup)), getattr(ImportOptions, "None"))
+                    self._project().Save()
+                    restored = True
+            except Exception as rollback_exc:
+                rollback_error = str(rollback_exc)
+            raise RuntimeError(f"Screen replacement failed; restored={restored}; backup={backup}; "
+                               f"rollback_error={rollback_error}; error={exc}") from exc
+        self._project().Save()
+        return {"status": "replaced", "saved": True, **result}
 
     def _screen_template_root(self, target: Any) -> Any:
         stf = getattr(target, "ScreenTemplateFolder", None)
@@ -543,14 +693,71 @@ class TiaHmiClassicService:
     def list_connections(self) -> Dict[str, Any]:
         target = self._require_classic_target()
         rows: List[Dict[str, Any]] = []
-        for conn in self._iter_collection(getattr(target, "Connections", None)):
+        connections = self._connections(target)
+        for conn in connections:
             rows.append(
                 {
                     "name": self._safe_str(getattr(conn, "Name", "")),
                     "partner": self._safe_str(getattr(conn, "Partner", "")),
                 }
             )
-        return {"status": "ok", "connection_count": len(rows), "connections": rows}
+        return {"status": "ok", "connection_count": len(rows), "connections": rows,
+                "scope": "exportable_nonintegrated_connections",
+                "note": "Classic Openness does not export integrated connections; an empty list does not mean the HMI has no configured PLC connection."}
+
+    def _connections(self, target):
+        # Do not report an empty collection when pythonnet failed to expose it.
+        try:
+            collection = target.Connections
+        except AttributeError:
+            prop = target.GetType().GetProperty("Connections")
+            if prop is None:
+                raise RuntimeError("HmiTarget.Connections is unavailable")
+            collection = prop.GetValue(target)
+        try:
+            return list(collection)
+        except Exception:
+            return [collection[i] for i in range(int(collection.Count))]
+
+    def export_connection(self, connection_name: str, output_path: str):
+        import System
+        from Siemens.Engineering import ExportOptions
+        target = self._require_classic_target()
+        matches = [c for c in self._connections(target) if str(c.Name) == connection_name]
+        if len(matches) != 1:
+            raise ValueError(f"Expected one exportable connection named {connection_name!r}; found {len(matches)}. Classic Openness does not support exporting integrated connections.")
+        out = Path(output_path)
+        if not out.is_absolute():
+            raise ValueError("output_path must be absolute")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        matches[0].Export(System.IO.FileInfo(str(out)), ExportOptions.WithDefaults)
+        return {"status": "exported", "connection_name": connection_name, "output_path": str(out)}
+
+    def import_connection(self, input_path: str, dry_run: bool = True, override: bool = False):
+        import xml.etree.ElementTree as ET
+        target = self._require_classic_target()
+        src = Path(input_path)
+        if not src.is_absolute() or not src.is_file():
+            raise ValueError("input_path must be an existing absolute file")
+        root = ET.parse(src).getroot()
+        objects = root.findall("Hmi.Communication.Connection")
+        if not objects or any(c.tag not in ("Engineering", "DocumentInfo", "Hmi.Communication.Connection") for c in root):
+            raise ValueError("Expected a connection-only Simatic ML document")
+        names = [c.findtext("AttributeList/Name") for c in objects]
+        if any(not n for n in names) or len(names) != len(set(names)):
+            raise ValueError("Connection names must be present and unique")
+        existing = {str(c.Name) for c in self._connections(target)}
+        conflicts = sorted(existing.intersection(names))
+        if conflicts and not override:
+            raise ValueError(f"Existing connections require explicit override: {conflicts}")
+        result = {"dry_run": dry_run, "connections": names, "conflicts": conflicts, "input_path": str(src),
+                  "scope": "nonintegrated_connections", "note": "Integrated-connection conflicts cannot be fully preflighted; Openness rejects replacing an integrated connection."}
+        if not dry_run:
+            import System
+            from Siemens.Engineering import ImportOptions
+            target.Connections.Import(System.IO.FileInfo(str(src)), ImportOptions.Override if override else getattr(ImportOptions, "None"))
+            result["readback"] = self.list_connections()
+        return result
 
     def delete_tags(
         self,
@@ -634,14 +841,49 @@ class TiaHmiClassicService:
         from Siemens.Engineering import ImportOptions
 
         target = self._require_classic_target()
-        table = self._resolve_tag_table(target, tag_table_name, tag_folder=tag_folder)
         src = Path(input_path)
         if not src.is_absolute() or not src.is_file():
             raise FileNotFoundError(f"input_path not found: {src}")
+        import xml.etree.ElementTree as ET
+
+        root = ET.parse(src).getroot()
+        table_nodes = root.findall("Hmi.Tag.TagTable")
+        options = ImportOptions.Override if override else getattr(ImportOptions, "None")
+        if table_nodes:
+            # Whole-table XML uses TagTables.Import; Tags.Import only accepts tags.
+            # Keep the legacy flat-tag path and its default-table behavior intact.
+            if len(table_nodes) != 1 or root.findall("Hmi.Tag.Tag"):
+                raise ValueError("Import one complete HMI tag table per file; do not mix flat tags.")
+            table_name = self._sanitize_openness_text(table_nodes[0].findtext("AttributeList/Name"))
+            if not table_name or (tag_table_name and table_name != self._sanitize_openness_text(tag_table_name)):
+                raise ValueError("XML tag table name must match tag_table_name.")
+            folder = self._resolve_tag_folder(target, tag_folder)
+            tables = getattr(folder, "TagTables", None)
+            if tables is None or not hasattr(tables, "Import"):
+                raise RuntimeError("TagFolder.TagTables.Import not available.")
+            names = [self._sanitize_openness_text(n.findtext("AttributeList/Name"))
+                     for n in table_nodes[0].findall("ObjectList/Hmi.Tag.Tag")]
+            if not all(names) or len(names) != len(set(names)):
+                raise ValueError("Empty or duplicate HMI tag names.")
+            # HMI names are global: never silently move/clone a referenced tag.
+            for name in names:
+                existing, owner = self._find_hmi_tag(target, name)
+                if existing is not None and owner != table_name:
+                    raise ValueError(f"Tag '{name}' already belongs to '{owner}'. Explicit migration required.")
+            imported = tables.Import(System.IO.FileInfo(str(src)), options)
+            table = self._resolve_tag_table(target, table_name, tag_folder=tag_folder)
+            actual = {self._safe_str(getattr(t, "Name", "")) for t in self._iter_collection(table.Tags)}
+            missing = sorted(set(names) - actual)
+            if missing:
+                raise RuntimeError(f"HMI table import incomplete: {missing}")
+            return {"status": "imported", "tag_table_name": table_name,
+                    "tag_folder": self._sanitize_openness_text(tag_folder), "input_path": str(src),
+                    "override": bool(override), "import_scope": "table", "imported_tag_count": len(names),
+                    "readback_verified": True, "import_result": self._safe_str(imported)}
+        table = self._resolve_tag_table(target, tag_table_name, tag_folder=tag_folder)
         tags = getattr(table, "Tags", None)
         if tags is None or not hasattr(tags, "Import"):
             raise RuntimeError("TagTable.Tags.Import not available.")
-        options = ImportOptions.Override if override else getattr(ImportOptions, "None")
         imported = tags.Import(System.IO.FileInfo(str(src)), options)
         return {
             "status": "imported",
@@ -1368,11 +1610,27 @@ class TiaHmiClassicService:
         if kind in {"screen", "screens"}:
             return self.read_screen(name)
         if kind in {"tag", "tags"}:
-            tags = self.list_tags(limit=2000)
-            match = [row for row in tags.get("tags", []) if row.get("name") == name]
-            if not match:
+            tag, table_name = self._find_hmi_tag(self._require_classic_target(), name)
+            if tag is None:
                 raise RuntimeError(f"HMI tag '{name}' not found.")
-            return {"status": "ok", "tag": match[0]}
+            # Attribute names differ from direct properties in Classic. Report
+            # only values actually read, and expose the available schema.
+            values, errors, infos = {}, {}, []
+            for info in tag.GetAttributeInfos():
+                key = str(info.Name)
+                infos.append({"name": key, "type": str(getattr(info, "Type", "")), "access": str(getattr(info, "AccessMode", ""))})
+                try:
+                    values[key] = self._safe_str(tag.GetAttribute(key))
+                except Exception as exc:
+                    errors[key] = self._safe_str(exc)
+            row = {"name": name, "table": table_name,
+                   "datatype": values.get("DataType", values.get("DataTypeName", "")),
+                   "connection": values.get("Connection", ""),
+                   "plctag": values.get("ControllerTag", values.get("PlcTag", "")),
+                   "address": values.get("LogicalAddress", values.get("Address", "")),
+                   "length": values.get("Length", "")}
+            return {"status": "ok", "tag": row,
+                    "attributes": values, "attribute_infos": infos, "read_errors": errors}
         if kind in {"connection", "connections"}:
             rows = self.list_connections().get("connections", [])
             match = [row for row in rows if row.get("name") == name]

@@ -1,22 +1,10 @@
 ---
-description: Require PLC Offline state before SuperPLC engineering mutations
+description: 工程修改的 Offline 核验
 alwaysApply: true
 ---
 
-# PLC Online/Offline Engineering Gate
+# 离线工程
 
-1. TIA/Openness project attachment and PLC `OnlineProvider.State` are separate states.
-   The MCP may remain attached to TIA while the PLC is online.
-2. Immediately before changing PLC program blocks, PLC types, tag tables, hardware,
-   device attributes, modules, addresses, VCI mappings, or before a non-dry-run import,
-   sync, or VCI push, call `superplc_online_status`.
-3. Require the exact PLC state `Offline`. `Connecting`, `Online`, `Disconnecting`,
-   `Incompatible`, `NotReachable`, `Protected`, unknown state, and a failed status query
-   all block the engineering mutation.
-4. While the PLC is not Offline, permit only read-only project inspection, online
-   configuration/status, compare, diagnostics, S7/OPC UA runtime reads, and separately
-   previewed and confirmed download/upload workflows.
-5. `superplc_online_disconnect` disconnects the Openness engineering connection; it does
-   not stop the PLC. Re-read status and require Offline before mutation.
-6. A dry-run may analyze a proposed change while online only when it cannot mutate TIA,
-   VCI mappings, local source-of-truth files, or the PLC.
+挂接博途与 PLC 在线状态相互独立。修改程序、类型、标签、硬件、地址、映射或导入前必须核实 OnlineProvider.State 恰为 Offline。由 MCP 在执行时检查的操作（含 superplc_change_transaction）不另查状态。缺少内置核验的入口在写前调用 superplc_online_status。未知、失败及其他状态均停止该写入。
+
+只读查询和无副作用的预演无需离线。按授权断开工程连接后重新核实状态，断开不等于停机。部署和运行值操作按各自流程。

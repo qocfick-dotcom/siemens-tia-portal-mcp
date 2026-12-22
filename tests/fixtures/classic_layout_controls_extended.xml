@@ -1,0 +1,488 @@
+<?xml version='1.0' encoding='utf-8'?>
+<Document>
+  <Hmi.Screen.TextField ID="10" CompositionName="ScreenItems">
+    <AttributeList>
+      <BackColor>255, 255, 255</BackColor>
+      <BackFillStyle>Transparent</BackFillStyle>
+      <BorderBackColor>101, 103, 115</BorderBackColor>
+      <BorderColor>71, 73, 87</BorderColor>
+      <BorderWidth>0</BorderWidth>
+      <BottomMargin>2</BottomMargin>
+      <CornerRadius>3</CornerRadius>
+      <EdgeStyle>Double</EdgeStyle>
+      <FitToLargest>false</FitToLargest>
+      <Flashing>None</Flashing>
+      <ForeColor>0, 0, 0</ForeColor>
+      <Height>29</Height>
+      <HorizontalAlignment>Left</HorizontalAlignment>
+      <Left>343</Left>
+      <LeftMargin>3</LeftMargin>
+      <ObjectName>文本域_86</ObjectName>
+      <RightMargin>2</RightMargin>
+      <TabIndex>-1</TabIndex>
+      <TextOrientation>Horizontal</TextOrientation>
+      <Top>12</Top>
+      <TopMargin>2</TopMargin>
+      <UseDesignColorSchema>false</UseDesignColorSchema>
+      <VerticalAlignment>Middle</VerticalAlignment>
+      <Width>128</Width>
+    </AttributeList>
+    <ObjectList>
+      <Hmi.Globalization.MultiLingualFont ID="11" CompositionName="Font">
+        <ObjectList>
+          <Hmi.Globalization.FontItem ID="12" CompositionName="Items">
+            <AttributeList>
+              <Culture>zh-CN</Culture>
+              <FontFamily>宋体</FontFamily>
+              <FontSize>19</FontSize>
+              <FontStyle>Bold</FontStyle>
+            </AttributeList>
+          </Hmi.Globalization.FontItem>
+          <Hmi.Globalization.FontItem ID="13" CompositionName="Items">
+            <AttributeList>
+              <Culture>en-US</Culture>
+              <FontFamily>宋体</FontFamily>
+              <FontSize>19</FontSize>
+              <FontStyle>Bold</FontStyle>
+            </AttributeList>
+          </Hmi.Globalization.FontItem>
+        </ObjectList>
+      </Hmi.Globalization.MultiLingualFont>
+      <MultilingualText ID="14" CompositionName="Text">
+        <ObjectList>
+          <MultilingualTextItem ID="15" CompositionName="Items">
+            <AttributeList>
+              <Culture>en-US</Culture>
+              <Text>
+                <body>
+                  <p>Text</p>
+                </body>
+              </Text>
+            </AttributeList>
+          </MultilingualTextItem>
+          <MultilingualTextItem ID="16" CompositionName="Items">
+            <AttributeList>
+              <Culture>zh-CN</Culture>
+              <Text>
+                <body>
+                  <p>示例状态</p>
+                </body>
+              </Text>
+            </AttributeList>
+          </MultilingualTextItem>
+        </ObjectList>
+      </MultilingualText>
+    </ObjectList>
+  </Hmi.Screen.TextField>
+  <Hmi.Screen.Button ID="17" CompositionName="ScreenItems">
+    <AttributeList>
+      <BackColor>0, 0, 255</BackColor>
+      <BackFillStyle>Solid</BackFillStyle>
+      <BitNumber>0</BitNumber>
+      <BorderBackColor>105, 105, 105</BorderBackColor>
+      <BorderColor>71, 73, 87</BorderColor>
+      <BorderWidth>0</BorderWidth>
+      <CornerRadius>0</CornerRadius>
+      <CornerStyle>Pointed</CornerStyle>
+      <EdgeStyle>Solid</EdgeStyle>
+      <Enabled>true</Enabled>
+      <FirstGradientColor>131, 132, 142</FirstGradientColor>
+      <FirstGradientOffset>15</FirstGradientOffset>
+      <FitToLargest>false</FitToLargest>
+      <Flashing>None</Flashing>
+      <FocusColor>148, 182, 231</FocusColor>
+      <FocusWidth>2</FocusWidth>
+      <ForeColor>0, 0, 0</ForeColor>
+      <Height>33</Height>
+      <HorizontalAlignment>Center</HorizontalAlignment>
+      <HorizontalPictureAlignment>Center</HorizontalPictureAlignment>
+      <HotKey>0</HotKey>
+      <Left>190</Left>
+      <MiddleGradientColor>99, 101, 113</MiddleGradientColor>
+      <Mode>GraphicList</Mode>
+      <ObjectName>模板_按钮_10</ObjectName>
+      <PictureAreaBottomMargin>0</PictureAreaBottomMargin>
+      <PictureAreaLeftMargin>0</PictureAreaLeftMargin>
+      <PictureAreaRightMargin>0</PictureAreaRightMargin>
+      <PictureAreaTopMargin>0</PictureAreaTopMargin>
+      <PictureAutoSizing>StretchPicture</PictureAutoSizing>
+      <SecondGradientColor>88, 90, 103</SecondGradientColor>
+      <SecondGradientOffset>15</SecondGradientOffset>
+      <TabIndex>1</TabIndex>
+      <TextAreaBottomMargin>0</TextAreaBottomMargin>
+      <TextAreaLeftMargin>0</TextAreaLeftMargin>
+      <TextAreaRightMargin>0</TextAreaRightMargin>
+      <TextAreaTopMargin>0</TextAreaTopMargin>
+      <TextOrientation>Horizontal</TextOrientation>
+      <Top>137</Top>
+      <UseDesignColorSchema>false</UseDesignColorSchema>
+      <UseFirstGradient>false</UseFirstGradient>
+      <UseSecondGradient>false</UseSecondGradient>
+      <UseTwoHandOperation>false</UseTwoHandOperation>
+      <VerticalAlignment>Middle</VerticalAlignment>
+      <VerticalPictureAlignment>Middle</VerticalPictureAlignment>
+      <Width>8</Width>
+    </AttributeList>
+    <LinkList>
+      <PictureList TargetID="@OpenLink">
+        <Name>DemoTrigger</Name>
+      </PictureList>
+      <PictureOff TargetID="@OpenLink">
+        <Name>按钮按下_3</Name>
+      </PictureOff>
+      <PictureOn TargetID="@OpenLink">
+        <Name>按钮按下_2</Name>
+      </PictureOn>
+      <TextList TargetID="@OpenLink">
+        <Name>DemoStatus</Name>
+      </TextList>
+    </LinkList>
+    <ObjectList>
+      <Hmi.Globalization.MultiLingualFont ID="1C" CompositionName="Font">
+        <ObjectList>
+          <Hmi.Globalization.FontItem ID="1D" CompositionName="Items">
+            <AttributeList>
+              <Culture>zh-CN</Culture>
+              <FontFamily>宋体</FontFamily>
+              <FontSize>17</FontSize>
+              <FontStyle>Bold</FontStyle>
+            </AttributeList>
+          </Hmi.Globalization.FontItem>
+          <Hmi.Globalization.FontItem ID="1E" CompositionName="Items">
+            <AttributeList>
+              <Culture>en-US</Culture>
+              <FontFamily>宋体</FontFamily>
+              <FontSize>17</FontSize>
+              <FontStyle>Bold</FontStyle>
+            </AttributeList>
+          </Hmi.Globalization.FontItem>
+        </ObjectList>
+      </Hmi.Globalization.MultiLingualFont>
+      <MultilingualText ID="1F" CompositionName="HelpText">
+        <ObjectList>
+          <MultilingualTextItem ID="20" CompositionName="Items">
+            <AttributeList>
+              <Culture>en-US</Culture>
+              <Text />
+            </AttributeList>
+          </MultilingualTextItem>
+          <MultilingualTextItem ID="21" CompositionName="Items">
+            <AttributeList>
+              <Culture>zh-CN</Culture>
+              <Text />
+            </AttributeList>
+          </MultilingualTextItem>
+        </ObjectList>
+      </MultilingualText>
+      <Hmi.Screen.Property ID="22" CompositionName="Properties">
+        <AttributeList>
+          <Name>ProcessValue</Name>
+        </AttributeList>
+        <ObjectList>
+          <Hmi.Dynamic.TagConnectionDynamic ID="23" CompositionName="Dynamic">
+            <AttributeList>
+              <Indirect>false</Indirect>
+            </AttributeList>
+            <LinkList>
+              <Tag TargetID="@OpenLink">
+                <Name>DemoPosition{Index_0}</Name>
+              </Tag>
+            </LinkList>
+          </Hmi.Dynamic.TagConnectionDynamic>
+        </ObjectList>
+      </Hmi.Screen.Property>
+      <MultilingualText ID="25" CompositionName="TextOff">
+        <ObjectList>
+          <MultilingualTextItem ID="26" CompositionName="Items">
+            <AttributeList>
+              <Culture>en-US</Culture>
+              <Text>
+                <body>
+                  <p>Text</p>
+                </body>
+              </Text>
+            </AttributeList>
+          </MultilingualTextItem>
+          <MultilingualTextItem ID="27" CompositionName="Items">
+            <AttributeList>
+              <Culture>zh-CN</Culture>
+              <Text>
+                <body>
+                  <p>运行</p>
+                </body>
+              </Text>
+            </AttributeList>
+          </MultilingualTextItem>
+        </ObjectList>
+      </MultilingualText>
+      <MultilingualText ID="28" CompositionName="TextOn">
+        <ObjectList>
+          <MultilingualTextItem ID="29" CompositionName="Items">
+            <AttributeList>
+              <Culture>en-US</Culture>
+              <Text>
+                <body>
+                  <p>Text</p>
+                </body>
+              </Text>
+            </AttributeList>
+          </MultilingualTextItem>
+          <MultilingualTextItem ID="2A" CompositionName="Items">
+            <AttributeList>
+              <Culture>zh-CN</Culture>
+              <Text>
+                <body>
+                  <p>运行中</p>
+                </body>
+              </Text>
+            </AttributeList>
+          </MultilingualTextItem>
+        </ObjectList>
+      </MultilingualText>
+    </ObjectList>
+  </Hmi.Screen.Button>
+  <Hmi.Screen.IOField ID="6" CompositionName="ScreenItems">
+    <AttributeList>
+      <AboveUpperLimitColor>237, 88, 97</AboveUpperLimitColor>
+      <BackColor>255, 255, 153</BackColor>
+      <BackFillStyle>Transparent</BackFillStyle>
+      <BelowLowerLimitColor>241, 161, 44</BelowLowerLimitColor>
+      <BorderBackColor>101, 103, 115</BorderBackColor>
+      <BorderColor>71, 73, 87</BorderColor>
+      <BorderWidth>0</BorderWidth>
+      <BottomMargin>2</BottomMargin>
+      <CornerRadius>3</CornerRadius>
+      <DataFormat>Decimal</DataFormat>
+      <EdgeStyle>Double</EdgeStyle>
+      <Enabled>true</Enabled>
+      <FieldLength>5</FieldLength>
+      <FitToLargest>false</FitToLargest>
+      <Flashing>None</Flashing>
+      <ForeColor>150, 150, 150</ForeColor>
+      <FormatPattern>99999</FormatPattern>
+      <Height>19</Height>
+      <HiddenInput>false</HiddenInput>
+      <HorizontalAlignment>Left</HorizontalAlignment>
+      <Left>496</Left>
+      <LeftMargin>3</LeftMargin>
+      <Mode>Output</Mode>
+      <ObjectName>I/O 域_1</ObjectName>
+      <RightMargin>2</RightMargin>
+      <ShiftDecimalPoint>0</ShiftDecimalPoint>
+      <ShowLeadingZeros>false</ShowLeadingZeros>
+      <TabIndex>-1</TabIndex>
+      <TextOrientation>Horizontal</TextOrientation>
+      <Top>15</Top>
+      <TopMargin>2</TopMargin>
+      <Unit />
+      <UseDesignColorSchema>false</UseDesignColorSchema>
+      <UseTwoHandOperation>false</UseTwoHandOperation>
+      <VerticalAlignment>Middle</VerticalAlignment>
+      <Width>60</Width>
+    </AttributeList>
+    <ObjectList>
+      <Hmi.Globalization.MultiLingualFont ID="7" CompositionName="Font">
+        <ObjectList>
+          <Hmi.Globalization.FontItem ID="8" CompositionName="Items">
+            <AttributeList>
+              <Culture>zh-CN</Culture>
+              <FontFamily>宋体</FontFamily>
+              <FontSize>10</FontSize>
+              <FontStyle>Bold</FontStyle>
+            </AttributeList>
+          </Hmi.Globalization.FontItem>
+          <Hmi.Globalization.FontItem ID="9" CompositionName="Items">
+            <AttributeList>
+              <Culture>en-US</Culture>
+              <FontFamily>宋体</FontFamily>
+              <FontSize>10</FontSize>
+              <FontStyle>Bold</FontStyle>
+            </AttributeList>
+          </Hmi.Globalization.FontItem>
+        </ObjectList>
+      </Hmi.Globalization.MultiLingualFont>
+      <MultilingualText ID="A" CompositionName="HelpText">
+        <ObjectList>
+          <MultilingualTextItem ID="B" CompositionName="Items">
+            <AttributeList>
+              <Culture>en-US</Culture>
+              <Text />
+            </AttributeList>
+          </MultilingualTextItem>
+          <MultilingualTextItem ID="C" CompositionName="Items">
+            <AttributeList>
+              <Culture>zh-CN</Culture>
+              <Text />
+            </AttributeList>
+          </MultilingualTextItem>
+        </ObjectList>
+      </MultilingualText>
+      <Hmi.Screen.Property ID="D" CompositionName="Properties">
+        <AttributeList>
+          <Name>ProcessValue</Name>
+        </AttributeList>
+        <ObjectList>
+          <Hmi.Dynamic.TagConnectionDynamic ID="E" CompositionName="Dynamic">
+            <AttributeList>
+              <Indirect>false</Indirect>
+            </AttributeList>
+            <LinkList>
+              <Tag TargetID="@OpenLink">
+                <Name>DemoPage</Name>
+              </Tag>
+            </LinkList>
+          </Hmi.Dynamic.TagConnectionDynamic>
+        </ObjectList>
+      </Hmi.Screen.Property>
+    </ObjectList>
+  </Hmi.Screen.IOField>
+  <Hmi.Screen.SymbolicIOField ID="9" CompositionName="ScreenItems">
+    <AttributeList>
+      <AboveUpperLimitColor>237, 88, 97</AboveUpperLimitColor>
+      <BackColor>255, 255, 0</BackColor>
+      <BackFillStyle>Solid</BackFillStyle>
+      <BelowLowerLimitColor>241, 161, 44</BelowLowerLimitColor>
+      <BitNumber>0</BitNumber>
+      <BorderBackColor>107, 105, 107</BorderBackColor>
+      <BorderColor>66, 73, 82</BorderColor>
+      <BorderWidth>0</BorderWidth>
+      <BottomMargin>2</BottomMargin>
+      <CornerRadius>0</CornerRadius>
+      <CountVisibleItems>3</CountVisibleItems>
+      <EdgeStyle>Solid</EdgeStyle>
+      <Enabled>true</Enabled>
+      <EvenRowBackColor>230, 230, 232</EvenRowBackColor>
+      <FitToLargest>false</FitToLargest>
+      <Flashing>None</Flashing>
+      <FlashingOnLimitViolation>false</FlashingOnLimitViolation>
+      <ForeColor>0, 0, 0</ForeColor>
+      <Height>49</Height>
+      <HorizontalAlignment>Center</HorizontalAlignment>
+      <Left>279</Left>
+      <LeftMargin>3</LeftMargin>
+      <Mode>InOutput</Mode>
+      <ObjectName>符号 I/O 域_11</ObjectName>
+      <OnValue>1</OnValue>
+      <RightMargin>2</RightMargin>
+      <SelectBackColor>0, 0, 0</SelectBackColor>
+      <SelectForeColor>255, 255, 255</SelectForeColor>
+      <ShowDropDownButton>true</ShowDropDownButton>
+      <ShowDropDownList>true</ShowDropDownList>
+      <TabIndex>1</TabIndex>
+      <TextOrientation>Horizontal</TextOrientation>
+      <Top>8</Top>
+      <TopMargin>2</TopMargin>
+      <UseDesignColorSchema>false</UseDesignColorSchema>
+      <VerticalAlignment>Middle</VerticalAlignment>
+      <Width>240</Width>
+    </AttributeList>
+    <LinkList>
+      <TextList TargetID="@OpenLink">
+        <Name>DemoAxisList</Name>
+      </TextList>
+    </LinkList>
+    <ObjectList>
+      <Hmi.Globalization.MultiLingualFont ID="B" CompositionName="Font">
+        <ObjectList>
+          <Hmi.Globalization.FontItem ID="C" CompositionName="Items">
+            <AttributeList>
+              <Culture>zh-CN</Culture>
+              <FontFamily>Tahoma</FontFamily>
+              <FontSize>19</FontSize>
+              <FontStyle>Bold</FontStyle>
+            </AttributeList>
+          </Hmi.Globalization.FontItem>
+          <Hmi.Globalization.FontItem ID="D" CompositionName="Items">
+            <AttributeList>
+              <Culture>en-US</Culture>
+              <FontFamily>Tahoma</FontFamily>
+              <FontSize>19</FontSize>
+              <FontStyle>Bold</FontStyle>
+            </AttributeList>
+          </Hmi.Globalization.FontItem>
+        </ObjectList>
+      </Hmi.Globalization.MultiLingualFont>
+      <MultilingualText ID="E" CompositionName="HelpText">
+        <ObjectList>
+          <MultilingualTextItem ID="F" CompositionName="Items">
+            <AttributeList>
+              <Culture>en-US</Culture>
+              <Text />
+            </AttributeList>
+          </MultilingualTextItem>
+          <MultilingualTextItem ID="10" CompositionName="Items">
+            <AttributeList>
+              <Culture>zh-CN</Culture>
+              <Text />
+            </AttributeList>
+          </MultilingualTextItem>
+        </ObjectList>
+      </MultilingualText>
+      <Hmi.Screen.Property ID="11" CompositionName="Properties">
+        <AttributeList>
+          <Name>ProcessValue</Name>
+        </AttributeList>
+        <ObjectList>
+          <Hmi.Dynamic.TagConnectionDynamic ID="12" CompositionName="Dynamic">
+            <AttributeList>
+              <Indirect>false</Indirect>
+            </AttributeList>
+            <LinkList>
+              <Tag TargetID="@OpenLink">
+                <Name>DemoAxis</Name>
+              </Tag>
+            </LinkList>
+          </Hmi.Dynamic.TagConnectionDynamic>
+        </ObjectList>
+      </Hmi.Screen.Property>
+      <MultilingualText ID="14" CompositionName="TextOff">
+        <ObjectList>
+          <MultilingualTextItem ID="15" CompositionName="Items">
+            <AttributeList>
+              <Culture>en-US</Culture>
+              <Text>
+                <body>
+                  <p>0</p>
+                </body>
+              </Text>
+            </AttributeList>
+          </MultilingualTextItem>
+          <MultilingualTextItem ID="16" CompositionName="Items">
+            <AttributeList>
+              <Culture>zh-CN</Culture>
+              <Text>
+                <body>
+                  <p>0</p>
+                </body>
+              </Text>
+            </AttributeList>
+          </MultilingualTextItem>
+        </ObjectList>
+      </MultilingualText>
+      <MultilingualText ID="17" CompositionName="TextOn">
+        <ObjectList>
+          <MultilingualTextItem ID="18" CompositionName="Items">
+            <AttributeList>
+              <Culture>en-US</Culture>
+              <Text>
+                <body>
+                  <p>1</p>
+                </body>
+              </Text>
+            </AttributeList>
+          </MultilingualTextItem>
+          <MultilingualTextItem ID="19" CompositionName="Items">
+            <AttributeList>
+              <Culture>zh-CN</Culture>
+              <Text>
+                <body>
+                  <p>1</p>
+                </body>
+              </Text>
+            </AttributeList>
+          </MultilingualTextItem>
+        </ObjectList>
+      </MultilingualText>
+    </ObjectList>
+  </Hmi.Screen.SymbolicIOField>
+</Document>

@@ -7,14 +7,153 @@ import shutil
 import tempfile
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable, List, Optional
+from typing import Any, Iterable, Optional
 
 from src.tia_code_transform_service import compile_result_ok
+from src.mcp.jobs import progress
 
 
 class TiaProjectService:
     def __init__(self, manager: Any) -> None:
         self.manager = manager
+        # Paths only. Never retain Openness handles or a live value between requests.
+        self._block_paths = {}
+        self._inventory = {}
+        self._index_generation = 0
+
+    def invalidate_index(self):
+        self._block_paths.clear()
+        self._inventory.clear()
+        self._index_generation += 1
+
+    def _blocks_at(self, names):
+        """One traversal for misses. Check the actual block even on a path hit."""
+        progress("block_lookup")
+        root = self._ensure_plc().BlockGroup
+        pending = dict.fromkeys(names)
+        result = {}
+        groups = {(): root}
+        for name in tuple(pending):
+            path = self._block_paths.get(name)
+            if path is None:
+                continue
+            try:
+                for i, part in enumerate(path):
+                    if path[: i + 1] not in groups:
+                        groups[path[: i + 1]] = groups[path[:i]].Groups.Find(part)
+                block = groups[path].Blocks.Find(name)
+                if block is not None and str(block.Name) == name:
+                    result[name] = block
+                    pending.pop(name)
+                    continue
+            except Exception as exc:
+                from src.mcp_session_guard import is_disposed
+
+                if is_disposed(exc):
+                    raise
+            self._block_paths.pop(name, None)
+        if pending:
+            progress("group_search")
+            for group, path in self._paths(root):
+                for name in tuple(pending):
+                    block = group.Blocks.Find(name)
+                    if block is not None:
+                        self._block_paths[name] = path
+                        result[name] = block
+                        pending.pop(name)
+                if not pending:
+                    break
+        if pending:
+            raise RuntimeError("Block not found: " + ", ".join(pending))
+        return result
+
+    def _paths(self, group, path=()):
+        yield group, path
+        for child in group.Groups:
+            yield from self._paths(child, (*path, str(child.Name)))
+
+    def inventory(self, kinds, refresh=False):
+        """Time-stamped discovery data. Actions always resolve again in TIA."""
+        import time
+
+        result = []
+        for kind in kinds:
+            hit = self._inventory.get(kind)
+            if refresh or not hit or time.monotonic() - hit[0] >= 30:
+                rows = []
+                if kind == "block":
+                    root = self._ensure_plc().BlockGroup
+                    for group, path in self._paths(root):
+                        for obj in group.Blocks:
+                            row = self._brief_block(obj, "/".join((str(root.Name), *path)))
+                            row["type"] = type(obj).__name__
+                            self._block_paths[row["name"]] = path
+                            rows.append(row)
+                elif kind in ("tag_table", "type"):
+                    iterator = self._iter_tag_tables if kind == "tag_table" else self._iter_plc_types
+                    for obj, path in iterator():
+                        rows.append({"name": str(obj.Name), "group_path": path, "type": type(obj).__name__})
+                elif kind == "tag":
+                    for table, path in self._iter_tag_tables():
+                        table_path = path + "/" + str(table.Name)
+                        for tag in table.Tags:
+                            rows.append(
+                                dict(
+                                    name=str(tag.Name),
+                                    group_path=table_path,
+                                    type="tag",
+                                    address=self._read_attr(tag, "LogicalAddress"),
+                                )
+                            )
+                elif kind == "device":
+                    project = self.manager.project
+
+                    def devices(group, path):
+                        if group is None:
+                            return
+                        for device in getattr(group, "Devices", ()):
+                            rows.append(dict(name=str(device.Name), type="device", group_path=path))
+                        for sub in getattr(group, "DeviceGroups", ()):
+                            devices(sub, path + "/" + str(sub.Name))
+
+                    devices(project, "Project")
+                    devices(getattr(project, "UngroupedDevicesGroup", None), "Ungrouped")
+                elif kind in ("screen", "hmi_tag"):
+                    if not self.manager.hmi_connected or self.manager.hmi_software is None:
+                        raise RuntimeError("No active Classic HMI binding.")
+                    if kind == "screen":
+                        data = self.manager.hmi_list_screens(limit=10000)
+                        rows.extend(
+                            dict(name=r["name"], group_path=r["folder_path"], type=kind)
+                            for r in data["screens"]
+                        )
+                    else:
+                        data = self.manager.hmi_list_tags(limit=10000)
+                        rows.extend(
+                            dict(
+                                name=r["name"],
+                                group_path=data["tag_table_name"],
+                                type=kind,
+                                address=r.get("address", ""),
+                            )
+                            for r in data["tags"]
+                        )
+                    if len(rows) >= 10000:
+                        raise ValueError("HMI catalog limit exceeded, use scoped HMI tools")
+                else:
+                    raise ValueError("Unsupported inventory kind")
+                hit = (time.monotonic(), time.time(), rows)
+                self._inventory[kind] = hit
+            result.extend(dict(row, kind=kind, observed_at=hit[1]) for row in hit[2])
+        return result
+
+    def _brief_block(self, block, group_name):
+        return dict(
+            name=self._read_attr(block, "Name"),
+            number=self._read_attr(block, "Number"),
+            language=self._read_attr(block, "ProgrammingLanguage"),
+            group_path=group_name,
+        )
 
     def _is_unicode_surrogate_error(self, exc: Exception) -> bool:
         msg = str(exc or "")
@@ -209,28 +348,38 @@ class TiaProjectService:
             "modified_date": self._read_attr(plc_type, "ModifiedDate"),
         }
 
-    def get_project_tree(self):
+    def _tree_lines(self):
         plc = self._ensure_plc()
-        lines: List[str] = []
-        lines.append(f"PLC: {getattr(plc, 'Name', '')}")
-        lines.append("Program blocks:")
+        yield f"PLC: {getattr(plc, 'Name', '')}"
+        yield "Program blocks:"
         for block, group_name in self._iter_blocks():
-            meta = self._block_meta(block, group_name)
+            meta = self._brief_block(block, group_name)
+            # A path from a preview is only a hint. Always verify the real name on a hit.
+            if group_name and meta["name"]:
+                self._block_paths[meta["name"]] = tuple(group_name.split("/")[1:])
             suffix = f" [{meta['language']}]" if meta.get("language") else ""
             number = f" #{meta['number']}" if meta.get("number") else ""
             group = f" ({meta['group_path']})" if meta.get("group_path") else ""
-            lines.append(f"- {meta['name']}{number}{suffix}{group}")
-        lines.append("PLC tags:")
+            yield f"- {meta['name']}{number}{suffix}{group}"
+        yield "PLC tags:"
         for table, group_path in self._iter_tag_tables():
             meta = self._tag_table_meta(table, group_path)
             group = f" ({meta['group_path']})" if meta.get("group_path") else ""
-            lines.append(f"- {meta['name']}{group}")
-        lines.append("PLC data types:")
+            yield f"- {meta['name']}{group}"
+        yield "PLC data types:"
         for plc_type, group_path in self._iter_plc_types():
             meta = self._plc_type_meta(plc_type, group_path)
             group = f" ({meta['group_path']})" if meta.get("group_path") else ""
-            lines.append(f"- {meta['name']}{group}")
-        return "\n".join(lines)
+            yield f"- {meta['name']}{group}"
+
+    def get_project_tree(self, limit=None):
+        lines, size = [], 0
+        for line in self._tree_lines():
+            lines.append(line)
+            size += len(line) + 1
+            if limit is not None and size > limit:
+                break
+        return "\n".join(lines)[:limit]
 
     def _generate_source(self, block: Any, extension: str) -> str:
         import System
@@ -315,12 +464,15 @@ class TiaProjectService:
             return ".db"
         return ".scl"
 
-    def _read_single_block(self, block_name: str) -> str:
-        block = self._find_block(block_name)
+    def _read_single_block(self, block_name: str, block=None) -> str:
+        if block is None:
+            block = self._find_block(block_name)
         if block is None:
             raise RuntimeError(f"Block not found: {block_name}")
 
-        meta = self._block_meta(block)
+        progress("source_export")
+        meta = self._brief_block(block,"")
+        meta["type"] = type(block).__name__
         language = str(meta.get("language") or "").upper()
         if "SCL" in language:
             body = self._generate_source(block, ".scl")
@@ -342,7 +494,7 @@ class TiaProjectService:
         ]
         return "\n".join(header) + body
 
-    def read_block(self, target_blocks):
+    def read_block_details(self, target_blocks):
         if isinstance(target_blocks, list):
             names = [str(x).strip() for x in target_blocks if str(x).strip()]
         elif isinstance(target_blocks, str) and "," in target_blocks:
@@ -351,8 +503,14 @@ class TiaProjectService:
             names = [str(target_blocks).strip()]
         if not names or not names[0]:
             raise RuntimeError("target_blocks is required")
-        results = [self._read_single_block(name) for name in names]
-        return "\n\n" + ("\n\n// ----- NEXT BLOCK -----\n\n".join(results))
+        blocks = self._blocks_at(names)
+        exports = {name: self._read_single_block(name, block) for name, block in blocks.items()}
+        progress("format_result")
+        languages = {name: self._read_attr(block, "ProgrammingLanguage") for name, block in blocks.items()}
+        return "\n\n" + "\n\n// ----- NEXT BLOCK -----\n\n".join(exports[n] for n in names), languages
+
+    def read_block(self, target_blocks):
+        return self.read_block_details(target_blocks)[0]
 
     def _trace_write_scl(self, action: str, **data) -> None:
         try:

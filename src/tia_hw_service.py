@@ -957,9 +957,34 @@ class TiaHwService:
         ctrl_path, _ctrl_item, ctrl_interface = self._select_network_interface(
             controller, controller_interface_path, "controller", "controller"
         )
-        remote_path, _remote_item, remote_interface = self._select_network_interface(
-            remote, remote_interface_path, "remote device", "connector"
-        )
+        try:
+            remote_path, _remote_item, remote_interface = self._select_network_interface(
+                remote, remote_interface_path, "remote device", "connector"
+            )
+        except ValueError:
+            # Devices without IO connectors (HMI panels, PCs) cannot join an IO
+            # system; only attach their single network node to the subnet so an
+            # HMI connection to the PLC can be configured.
+            plain = [
+                c for c in self._network_interface_candidates(remote, remote_interface_path)
+                if len(list(getattr(c[2], "Nodes", []) or [])) == 1
+            ]
+            if len(plain) != 1:
+                raise
+            remote_path, _remote_item, remote_interface = plain[0]
+            preview = {
+                "mode": "subnet_only",
+                "remote_device_name": self._safe_str(getattr(remote, "Name", remote_device_name)),
+                "remote_interface_path": remote_path,
+                "subnet_name": self._safe_str(getattr(subnet, "Name", subnet_name)),
+                "controller_subnet": self._connect_interface_to_subnet(ctrl_interface, subnet, True),
+                "remote_subnet": self._connect_interface_to_subnet(remote_interface, subnet, True),
+            }
+            if dry_run:
+                return {"status": "dry_run", "ok": True, "preview": preview}
+            self._connect_interface_to_subnet(ctrl_interface, subnet, False)
+            self._connect_interface_to_subnet(remote_interface, subnet, False)
+            return {"status": "subnet_connected", "ok": True, "result": preview}
         io_controllers = list(ctrl_interface.IoControllers)
         if len(io_controllers) != 1:
             raise ValueError(f"Expected one IO controller, got {len(io_controllers)}")

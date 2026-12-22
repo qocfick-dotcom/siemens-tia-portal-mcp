@@ -276,12 +276,13 @@ class TiaProjectLifecycleService:
         project_name = str(getattr(self.manager.project, "Name", "") or "")
         try:
             if save:
-                try:
-                    self.manager.project.Save()
-                except Exception:
-                    logger.debug("[Lifecycle] project.Save not available or failed", exc_info=True)
+                self.manager.project.Save()
             self.manager.project.Close()
-        finally:
+        except Exception:
+            # Preserve the owned portal and binding until the failed save/close is reconciled.
+            logger.exception("[Lifecycle] Save/close failed. Keeping the engineering session.")
+            raise
+        else:
             owned = bool(getattr(self.manager, "_owned_portal", False))
             if owned:
                 self._dispose_portal()

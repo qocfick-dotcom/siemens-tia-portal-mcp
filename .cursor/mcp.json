@@ -1,12 +1,12 @@
 {
   "mcpServers": {
     "superplc": {
-      "command": "C:\\path\\to\\superplc-mcp\\env\\Scripts\\python.exe",
+      "command": "C:\\path\\to\\siemens-tia-portal-mcp\\env\\Scripts\\python.exe",
       "args": ["-m", "src.mcp_main", "--stdio"],
-      "cwd": "C:\\path\\to\\superplc-mcp",
+      "cwd": "C:\\path\\to\\siemens-tia-portal-mcp",
       "env": {
-        "PYTHONPATH": "C:\\path\\to\\superplc-mcp",
-        "SUPERPLC_APP_ROOT": "C:\\path\\to\\superplc-mcp"
+        "PYTHONPATH": "C:\\path\\to\\siemens-tia-portal-mcp",
+        "SUPERPLC_APP_ROOT": "C:\\path\\to\\siemens-tia-portal-mcp"
       }
     }
   }

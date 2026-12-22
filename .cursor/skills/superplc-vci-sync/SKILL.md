@@ -1,96 +1,13 @@
 ---
 name: superplc-vci-sync
-description: Bind TIA VCI workspace to project folder and sync PLC code pull/push via SuperPLC MCP. Use when initializing VCI mapping, pulling TIA to local, pushing local edits back, or troubleshooting VCI sync.
+description: 博途 VCI 工作区准备、增量同步、映射检查与冲突处理。
 ---
 
-# SuperPLC VCI Sync
+# 已有工程同步
 
-## Prerequisites
+1. 复用已核实的工程、PID、PLC 和项目配置中的 workspace_name、绝对 local_path。新客户端先用 superplc_session 核对一次。已有映射按实际 relative_paths 选取。初建或缺映射才创建工作区、建壳、Connect。
+2. 编辑前按需一次 superplc_vci_prepare_edit，复用就绪文件。保留本地编辑，冲突只处理相关项。已编辑好且明确同步的文件直接进入校验，不重复准备。仅改本地到此为止。
+3. 按项目已有规则校验本次文件，确认实际扫描目标。SuperPLC 3.1 同一工作区一次 superplc_change_transaction(workspace_name, local_path, relative_paths, dry_run=false)。普通同步无需固定确认串。目标、Offline、预演、串行推送、编译、保存和回比由服务完成。不再前后插入状态、比较、编译或保存调用。
+4. applied 查看 changed、编译、保存及 post_compare。nothing_to_push 表示已一致。applied_compile_failed 表示已导入但未保存，按诊断修正。未知结果查原 event_id 和实际状态，不盲重发。用户只要预演时用 dry_run=true，要求按该预演执行时带回 expected_digest。仅在明确需要副本时传 backup=true。
 
-1. TIA Portal open with target project.
-2. SuperPLC connected (`superplc_status` → `superplc_connect` if needed).
-3. `project/vci.yaml` configured with absolute `local_path`.
-
-## vci.yaml Example
-
-```yaml
-workspace_name: WorkSpace_AIPLC
-mapping_name: WorkSpace_AIPLC_Mapping
-local_path: "C:/Users/.../DEMO01"   # absolute; Cursor workspace root
-plc_name: ""                          # optional override
-```
-
-## Sync Sequence
-
-### Initialize (first time or after project move)
-
-```
-superplc_ensure_vci_workspace
-  local_path: <from vci.yaml>
-  workspace_name: WorkSpace_AIPLC
-  mapping_name: WorkSpace_AIPLC_Mapping
-  create_if_missing: true
-```
-
-### Pull (TIA → local, before editing)
-
-```
-superplc_vci_pull
-  local_path: <from vci.yaml>
-```
-
-Verify `PLC/` tree updated. Then edit offline with filesystem tools only.
-
-### Push (local → TIA, after editing)
-
-```
-# Step 1: dry-run
-superplc_vci_push
-  local_path: <from vci.yaml>
-  dry_run: true
-
-# Step 2: apply (user confirmed)
-superplc_vci_push
-  local_path: <from vci.yaml>
-  dry_run: false
-  compile: true
-```
-
-For multiple known paths, reuse the existing workspace tool instead of creating a project script:
-
-```
-superplc_vci_push_workspace_all
-  workspace_name: <from vci.yaml>
-  local_path: <from vci.yaml>
-  relative_paths: [<VCI relative paths>]
-  dry_run: true
-```
-
-After explicit user confirmation, repeat with `dry_run: false`. Use project YAML/manifest for station-specific path lists; do not create `opXX_vci_push_*.py`.
-
-### Status check
-
-```
-superplc_vci_status
-  local_path: <from vci.yaml>
-```
-
-## Rules
-
-- `local_path` must be **absolute** and **outside SuperPLC**.
-- Default push is dry-run; never skip dry-run without user approval.
-- If connection boundary (`project_name`, `plc_name`) does not match `vci.yaml` project, stop and report.
-- Partial block sync: pass `target_object_name` and `relative_workspace_path` when needed.
-- Before writing any new `.py`, Grep/Glob both `<ProjectRoot>/05_build/tools` and `<PLC_TOOLS_DIR>`, then check the existing MCP schemas.
-- Do not import `TiaManager` from project scripts or call VCI private members when a public MCP tool covers the operation.
-- On VCI unavailable: report structured error; do not fall back to removed export/mirror tools.
-
-## Troubleshooting
-
-| Symptom | Check |
-|---------|-------|
-| `local_path is required` | Set absolute path in `project/vci.yaml` |
-| Mapping missing | Run `ensure_vci_workspace` with `create_if_missing=true` |
-| Push rejected | TIA must be offline for structural changes; check connection via `superplc_status` |
-| Stale local files | Run `vci_pull` before editing |
-| Wrong project | Compare `superplc_status` project_name with workspace folder |
+已有批准不重问。不要扩大路径、强推或删除对象。旧版服务按实际 schema 执行。下载、传输与运行值写入独立授权。

@@ -3,6 +3,8 @@ from __future__ import annotations
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -11,9 +13,11 @@ if str(ROOT) not in sys.path:
 
 from src.mcp.schemas import DEFAULT_TOOL_SPECS
 from src.mcp.tools import SuperPLCMCPTools
+from src.mcp.errors import classify_error
 from src.tia_manager import TiaManager
 from src.tia_vci_service import TiaVciService
 from src.tia_vci_connect_blocks import vci_paths_equivalent, workspace_plc_prefix
+from src.tia_online_service import TiaOnlineService
 
 
 class _Runtime:
@@ -55,7 +59,222 @@ class _RouteTools(SuperPLCMCPTools):
         return None
 
 
+class DownloadUserManagementTests(unittest.TestCase):
+    KEEP = "KeepOnlineUserManagementData"
+    UPDATE = "UpdateUserManagementDataButKeepOnlinePassword"
+    RESET = "DownloadAllUserManagementDataResetToProject"
+
+    def setUp(self):
+        manager = SimpleNamespace(plc_display_name="PLC", project=SimpleNamespace(Name="OfflineTest"))
+        self.service = TiaOnlineService(manager)
+        self.provider = Mock()
+        self.service._download_provider = lambda: self.provider
+        self.service._select_configuration = lambda *a, **kw: "test target"
+        self.events = []
+        self.service._record_download_event = lambda stage, msg, data: self.events.append((stage, data))
+        self.options = {self.RESET: 2, self.UPDATE: 1, self.KEEP: 0}
+        self.prop = Mock(PropertyType=self.options)
+        self.prop.GetValue.return_value = 0
+        self.config_type = Mock(Name="UserManagementDownload")
+        self.config_type.GetProperty.return_value = self.prop
+        self.config = SimpleNamespace(GetType=lambda: self.config_type)
+
+        def download(target, pre, post, flags):
+            pre(self.config)
+            return SimpleNamespace(State="Success")
+
+        self.provider.Download.side_effect = download
+        # Use the real download_apply path without starting the CLR or connecting to TIA.
+        modules = patch.dict(sys.modules, {
+            "System": SimpleNamespace(Enum=SimpleNamespace(
+                GetNames=lambda enum: list(enum), Parse=lambda enum, name: enum[name],
+            )),
+            "Siemens.Engineering.Download": SimpleNamespace(
+                DownloadConfigurationDelegate=lambda fn: fn,
+                DownloadOptions=SimpleNamespace(Hardware=1, Software=2, SoftwareOnlyChanges=4),
+            ),
+        })
+        modules.start()
+        self.addCleanup(modules.stop)
+
+    def apply(self):
+        return self.service.download_apply(
+            download_scope="hardware_and_software_changes", confirmation="DOWNLOAD_TO_PLC"
+        )
+
+    def assert_blocked(self):
+        with self.assertRaisesRegex(RuntimeError, self.KEEP):
+            self.apply()
+        self.assertEqual(self.events[-1][0], "exception")
+        callback = self.events[-1][1]["callbacks"][-1]
+        self.assertFalse(callback["handled"])
+        self.assertIsNone(callback["chosen"])
+
+    def test_preview_describes_policy_without_downloading(self):
+        self.service._configuration_snapshot = lambda config: {}
+        self.service.status = lambda: {"online_state": "Offline"}
+        policy = self.service.download_preview()["user_management_policy"]
+        self.assertEqual(policy, {"when_requested": self.KEEP, "on_failure": "abort"})
+        self.provider.Download.assert_not_called()
+
+    def test_keep_zero_valued_selection_and_verify_it(self):
+        callback = self.apply()["callbacks"][0]
+        self.prop.SetValue.assert_called_once_with(self.config, 0, None)
+        self.prop.GetValue.assert_called_once_with(self.config, None)
+        self.assertEqual(callback["chosen"], self.KEEP)
+        self.assertTrue(callback["handled"])
+
+    def test_no_fallback_when_only_update_reset_or_generic_choices_exist(self):
+        del self.options[self.KEEP]
+        self.options["Overwrite"] = 3
+        self.assert_blocked()
+        self.prop.SetValue.assert_not_called()
+
+    def test_missing_property_aborts(self):
+        self.config_type.GetProperty.return_value = None
+        self.assert_blocked()
+        self.prop.SetValue.assert_not_called()
+
+    def test_rejected_keep_never_retries_with_another_choice(self):
+        self.prop.SetValue.side_effect = ValueError("selection invalid for target")
+        self.assert_blocked()
+        self.prop.SetValue.assert_called_once_with(self.config, 0, None)
+
+    def test_unverified_selection_aborts(self):
+        self.prop.GetValue.return_value = 2
+        self.assert_blocked()
+        self.prop.SetValue.assert_called_once_with(self.config, 0, None)
+
+    def test_unreadable_selection_aborts(self):
+        self.prop.GetValue.side_effect = ValueError("readback unavailable")
+        self.assert_blocked()
+
+    def test_unknown_user_management_callback_cannot_use_generic_overwrite(self):
+        self.config_type.Name = "UserManagementDownloadVNext"
+        self.options["Overwrite"] = 3
+        self.assert_blocked()
+        self.prop.SetValue.assert_not_called()
+
+    def test_delegate_wrapper_keeps_the_policy_error_visible(self):
+        def wrapped(target, pre, post, flags):
+            try:
+                pre(self.config)
+            except RuntimeError:
+                raise RuntimeError("Error when executing delegate.") from None
+
+        self.provider.Download.side_effect = wrapped
+        self.prop.GetValue.return_value = 1
+        self.assert_blocked()
+        self.assertIn("readback mismatch", self.events[-1][1]["callbacks"][0]["policy_error"])
+
+    def test_ignored_callback_error_cannot_start_modules_or_report_success(self):
+        def ignored(target, pre, post, flags):
+            with self.assertRaisesRegex(RuntimeError, self.KEEP):
+                pre(self.config)
+            self.config_type.Name = "StartModules"
+            self.prop.PropertyType = {"StartModule": 1}
+            with self.assertRaisesRegex(RuntimeError, self.KEEP):
+                post(self.config)
+            return SimpleNamespace(State="Success")
+
+        self.provider.Download.side_effect = ignored
+        del self.options[self.KEEP]
+        self.assert_blocked()
+        self.prop.SetValue.assert_not_called()
+
+    def test_no_implicit_stop_or_start(self):
+        def both(target, pre, post, flags):
+            self.config_type.Name = "StopModules"
+            self.prop.PropertyType = {"StopAll": 1, "NoAction": 0}
+            pre(self.config)
+            self.config_type.Name = "StartModules"
+            self.prop.PropertyType = {"StartModule": 2, "NoAction": 0}
+            post(self.config)
+            return SimpleNamespace(State="Success")
+        self.provider.Download.side_effect = both
+        self.apply()
+        self.assertEqual([v.args[1] for v in self.prop.SetValue.call_args_list], [0,0])
+        self.prop.SetValue.reset_mock()
+        self.service.download_apply(download_scope="software", confirmation="DOWNLOAD_TO_PLC",
+                                    stop_before=True, start_after=True)
+        self.assertEqual([v.args[1] for v in self.prop.SetValue.call_args_list], [1,2])
+
+    def test_unknown_callback_never_selects_generic_overwrite(self):
+        self.config_type.Name = "UnknownPrompt"
+        self.prop.PropertyType = {"Overwrite": 1, "NoAction": 0}
+        with self.assertRaisesRegex(RuntimeError, "Unhandled"):
+            self.apply()
+        self.prop.SetValue.assert_not_called()
+
+    def test_error_result_not_acknowledged(self):
+        from src.tia_api import TiaApiFacade
+        for state in ("Error", "Success", "", "Unexpected"):
+            api = TiaApiFacade(SimpleNamespace(download_apply=lambda: dict(result_state=state)))
+            result = api.api_download_apply()
+            self.assertEqual(result["ok"], state=="Success")
+            if not result["ok"]:
+                self.assertEqual(result["error"]["outcome"], "unknown")
+
+    def test_confirmation_still_required(self):
+        with self.assertRaisesRegex(RuntimeError, "DOWNLOAD_TO_PLC"):
+            self.service.download_apply(download_scope="hardware", confirmation="")
+        self.provider.Download.assert_not_called()
+
+
 class McpRegressionTests(unittest.TestCase):
+    def test_watch_table_property_matches_tia_v17_to_v20(self):
+        group = SimpleNamespace(
+            WatchTables=[SimpleNamespace(Name="Status", IsConsistent=True)],
+            ForceTables=[SimpleNamespace(Name="Force", IsConsistent=False)],
+        )
+        software = SimpleNamespace(WatchAndForceTableGroup=group)
+        service = TiaOnlineService(SimpleNamespace(plc_software=software))
+        self.assertEqual(service.watch_table_list(), {
+            "watch_tables": [{"name": "Status", "consistent": True}],
+            "force_tables": [{"name": "Force", "consistent": False}],
+        })
+
+    def test_failed_hmi_replacement_is_not_reported_side_effect_free(self):
+        result = classify_error("TIA object disposed after replacement", tool_name="superplc_hmi_replace_screen")
+        self.assertEqual(result.outcome, "unknown")
+
+    def test_hmi_folder_tools_schema_and_route(self):
+        specs = {spec.name: spec for spec in DEFAULT_TOOL_SPECS}
+        self.assertIn("superplc_hmi_organize_folders", SuperPLCMCPTools.ACTIVE_TOOLS)
+        self.assertTrue(specs["superplc_hmi_organize_folders"].input_schema["properties"]["dry_run"]["default"])
+        self.assertIn("target_folder_path", specs["superplc_hmi_replace_screen"].input_schema["properties"])
+        result = classify_error("TIA object disposed after folder creation", tool_name="superplc_hmi_organize_folders")
+        self.assertEqual(result.outcome, "unknown")
+
+    def test_online_guard_reads_state_without_initializing_configuration(self):
+        class Provider:
+            State = "Offline"
+
+            @property
+            def Configuration(self):
+                raise AssertionError("State checks must not initialize communication configuration")
+
+        service = TiaOnlineService(SimpleNamespace(plc_display_name="PLC"))
+        service._online_provider = lambda: Provider()
+        self.assertEqual(service.status()["online_state"], "Offline")
+
+    def test_hmi_mutations_require_exact_offline_state(self):
+        mutations = ["superplc_hmi_import_screen", "superplc_hmi_import_tag_table",
+                     "superplc_hmi_compile", "superplc_hmi_save_project",
+                     "superplc_hmi_import_connection", "superplc_hmi_replace_screen",
+                     "superplc_hmi_organize_folders"]
+        for name in mutations:
+            for state in ["Online", "Connecting", "NotReachable", "", "Offline"]:
+                with self.subTest(tool=name, state=state):
+                    tools = SuperPLCMCPTools(_Runtime(_OnlineManager(state)))
+                    blocked = tools._ensure_offline_for_mutation(name, {"dry_run": False})
+                    self.assertEqual(blocked is None, state == "Offline")
+
+    def test_connection_preview_does_not_require_offline(self):
+        tools = SuperPLCMCPTools(_Runtime(_OnlineManager("Online")))
+        self.assertIsNone(tools._ensure_offline_for_mutation("superplc_hmi_import_connection", {}))
+        self.assertIsNone(tools._ensure_offline_for_mutation("superplc_hmi_replace_screen", {}))
+
     def test_vci_rooted_mapping_path_is_made_relative(self):
         service = TiaVciService(manager=None)
         root = Path(r"C:\Work\PLC\projects\DEMO03\.workspace")

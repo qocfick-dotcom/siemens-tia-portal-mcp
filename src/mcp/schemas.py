@@ -62,8 +62,11 @@ def artifact(kind: str, text: str, *, format: str = "text", meta: Optional[Dict[
 
 STATUS_TOOL = ToolSpec(
     name="superplc_status",
-    description="Get current SuperPLC connection status.",
-    input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+    description="Get current SuperPLC connection status. Use include_tree_preview=false for binding checks without enumerating the PLC project tree.",
+    input_schema={"type": "object", "properties": {
+        "include_tree_preview": {"type": "boolean", "default": True,
+                                 "description": "Include the legacy project tree preview."}
+    }, "additionalProperties": False},
     danger_level="low",
     requires_connection=False,
     category="status",
@@ -267,7 +270,7 @@ HMI_IMPORT_SCREEN_TOOL = ToolSpec(
         "type": "object",
         "properties": {
             "input_path": {"type": "string"},
-            "screen_folder_name": {"type": "string"},
+            "screen_folder_name": {"type": "string", "description": "Exact relative folder path, e.g. Diagnostics/IO; missing paths are rejected. Omit for root."},
             "override": {"type": "boolean", "default": True},
         },
         "required": ["input_path"],
@@ -1137,6 +1140,14 @@ COMPILE_TOOL = ToolSpec(
     input_schema={
         "type": "object",
         "properties": {
+            "warmup_for": {
+                "type": "object",
+                "description": "Explicit offline compiler preparation only. Updates build state without saving or downloading. Pass the current broker identity and target after operator authorization.",
+                "properties": {"instance":{"type":"string"}, "generation":{"type":"integer"},
+                               "pid":{"type":"integer"}, "project":{"type":"string"}, "plc":{"type":"string"}},
+                "required": ["instance","generation","pid","project","plc"],
+                "additionalProperties": False,
+            },
             "max_messages": {
                 "type": "integer",
                 "default": 500,
@@ -1813,13 +1824,13 @@ WATCH_TABLE_IMPORT_TOOL = ToolSpec(
 )
 DOWNLOAD_PREVIEW_TOOL = ToolSpec(
     name="superplc_download_preview",
-    description="Resolve and report the exact PLC download target without downloading.",
+    description="Preview the PLC target and user management policy. TIA provides the actual choices only during download.",
     input_schema={"type": "object", "properties": ONLINE_SELECTION_PROPERTIES, "additionalProperties": False},
     danger_level="low", requires_connection=True, category="online",
 )
 DOWNLOAD_APPLY_TOOL = ToolSpec(
     name="superplc_download_apply",
-    description="Download hardware/software through Openness. Requires exact confirmation token; unknown callbacks fail closed.",
+    description="Download hardware/software through Openness. Requires exact confirmation. For UserManagementDownload, select and verify KeepOnlineUserManagementData or abort.",
     input_schema={
         "type": "object",
         "properties": {
@@ -1828,8 +1839,8 @@ DOWNLOAD_APPLY_TOOL = ToolSpec(
                 "type": "string",
                 "enum": ["hardware", "software", "software_changes", "hardware_and_software", "hardware_and_software_changes"],
             },
-            "stop_before": {"type": "boolean", "default": True},
-            "start_after": {"type": "boolean", "default": True},
+            "stop_before": {"type": "boolean", "default": False, "description": "Only with explicit stop authorization."},
+            "start_after": {"type": "boolean", "default": False, "description": "Only with explicit start authorization."},
             "confirmation": {"type": "string", "description": "Must equal DOWNLOAD_TO_PLC."},
         },
         "required": ["download_scope", "confirmation"],
@@ -2332,7 +2343,7 @@ XREF_TOOL = ToolSpec(
     name="superplc_xref",
     description=(
         "Cross references (Openness CrossReferenceService) for blocks, PLC tags/constants or UDTs. "
-        "access_filter='write' lists every writing location, e.g. to check a single output writer."
+        "access_filter='write' includes nested writers. Check truncated and per-object errors before inferring completeness."
     ),
     input_schema={
         "type": "object",
@@ -2479,21 +2490,22 @@ VCI_REBUILD_WORKSPACE_TOOL = ToolSpec(
 CHANGE_TRANSACTION_TOOL = ToolSpec(
     name="superplc_change_transaction",
     description=(
-        "One-shot change: encoding/structure preflight -> backup -> VCI compare -> push all listed files inside "
-        "ExclusiveAccess+Transaction (single undo unit, automatic rollback if any push fails) -> compile -> compare -> save. "
-        "Dry-run returns the plan; apply needs dry_run=false and confirmation=APPLY_CHANGE_TRANSACTION."
+        "Sync selected VCI files in one call. Pass workspace_name, absolute local_path, relative_paths "
+        "and dry_run=false to apply directly. Checks Offline and conflicts internally. Unchanged files skip "
+        "push/compile/save. Omit dry_run for preview. The digest and legacy required_confirmation are for reviewed changes."
     ),
     input_schema={
         "type": "object",
         "properties": {
             "workspace_name": _VCI_WS,
             "local_path": _VCI_ROOT,
-            "relative_paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 200},
+            "relative_paths": {"type": "array", "items": {"type": "string"}, "minItems": 1},
             "auto_detect": {"type": "boolean", "default": False, "description": "Use the files changed since the local baseline instead of relative_paths."},
             "dry_run": {"type": "boolean", "default": True},
-            "confirmation": {"type": "string"},
+            "confirmation": {"type": "string", "description": "APPLY_CHANGE_TRANSACTION only for implicit scope, force, or disabling transaction/compile."},
+            "expected_digest": {"type": "string", "description": "For explicit review only, exact digest returned by preview."},
             "compile": {"type": "boolean", "default": True},
-            "backup": {"type": "boolean", "default": True},
+            "backup": {"type": "boolean", "default": False, "description":"Also copy the incoming local files."},
             "use_transaction": {"type": "boolean", "default": True},
             "force": {"type": "boolean", "default": False, "description": "Bypass the VCI conflict guard (forced recovery only)."},
         },
@@ -2541,7 +2553,7 @@ VCI_DIRTY_FILES_TOOL = ToolSpec(
 VCI_PREPARE_EDIT_TOOL = ToolSpec(
     name="superplc_vci_prepare_edit",
     description=(
-        "Call BEFORE editing workspace files. Targeted pull compare for the given blocks/paths only (~0.3 s each): "
+        "Prepare only changed or not-yet-checked targets before editing. Targeted pull compare: "
         "objects changed in TIA are pulled into the workspace; local edits and conflicts are never overwritten. "
         "Returns absolute file paths with verdict ready / ready_local_edits / conflict / blocked. Writes only workspace files."
     ),
@@ -2574,7 +2586,17 @@ EXTENSION_TOOL_SPECS: List[ToolSpec] = [
 ]
 
 # Slim tool set: connection + VCI sync + inspect + compile + project/hardware P0.
+HMI_DEVELOPMENT_TOOLS = [
+    ToolSpec(name="superplc_hmi_organize_folders", description="Inspect or create exact relative nested Classic screen/tag folders. Empty paths only lists folders and contained screens or tag tables. Does not move/delete objects. Preview first; apply requires scoped authorization, exact Offline state, and saves each created folder.", input_schema={"type":"object","properties":{"kind":{"type":"string","enum":["screens","tags"],"default":"screens"},"paths":{"type":"array","items":{"type":"string"},"default":[]},"dry_run":{"type":"boolean","default":True}},"additionalProperties":False}, danger_level="high", requires_connection=True, category="hmi"),
+    ToolSpec(name="superplc_hmi_replace_screen", description="Preview or replace exactly one existing Classic screen using backup, save, Delete+Import and identity readback. Preserves name/number; optional target_folder_path relocates it to an existing exact relative directory. Otherwise preserves folder. Caller must authorize replacement. Export/compare content and navigation references, then compile/save after apply. Failed TIA sessions may require manual restore from backup.", input_schema={"type":"object","properties":{"screen_name":{"type":"string"},"input_path":{"type":"string"},"backup_path":{"type":"string"},"target_folder_path":{"type":"string","description":"Exact existing path relative to screen root. Empty string selects root; omitted preserves current folder."},"dry_run":{"type":"boolean","default":True}},"required":["screen_name","input_path","backup_path"],"additionalProperties":False}, danger_level="high", requires_connection=True, category="hmi"),
+    ToolSpec(name="superplc_hmi_export_connection", description="Export one existing nonintegrated Classic PLC-HMI connection as Simatic ML. Integrated connections cannot be exported by Openness.", input_schema={"type":"object","properties":{"connection_name":{"type":"string"},"output_path":{"type":"string"}},"required":["connection_name","output_path"],"additionalProperties":False}, requires_connection=True, category="hmi"),
+    ToolSpec(name="superplc_hmi_import_connection", description="Preview/import a Classic connection XML; dry-run by default. Does not create a connection without a reference XML.", input_schema={"type":"object","properties":{"input_path":{"type":"string"},"dry_run":{"type":"boolean","default":True},"override":{"type":"boolean","default":False}},"required":["input_path"],"additionalProperties":False}, requires_connection=True, danger_level="high", category="hmi"),
+    ToolSpec(name="superplc_hmi_generate_layout", description="Offline layout JSON to native Classic screen/tag XML, HTML preview and binding audit. Does not import or control equipment.", input_schema={"type":"object","properties":{"layout_path":{"type":"string"},"output_directory":{"type":"string"}},"required":["layout_path","output_directory"],"additionalProperties":False}, category="hmi"),
+    ToolSpec(name="superplc_hmi_save_project", description="Save the attached offline engineering project without closing TIA.", input_schema={"type":"object","properties":{},"additionalProperties":False}, requires_connection=True, category="hmi"),
+]
+
 DEFAULT_TOOL_SPECS: List[ToolSpec] = [
+    *HMI_DEVELOPMENT_TOOLS,
     STATUS_TOOL,
     SCAN_PROCESS_TOOL,
     CONNECT_TOOL,

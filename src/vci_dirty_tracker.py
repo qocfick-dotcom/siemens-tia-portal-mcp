@@ -112,7 +112,7 @@ class DirtyTracker:
         os.replace(tmp, self.path)
 
     # ------------------------------------------------------------ operations
-    def diff(self) -> Dict[str, object]:
+    def diff(self, *, refresh_baseline=True) -> Dict[str, object]:
         baseline = self.load()
         current = scan_workspace(self.root)
         if baseline is None:
@@ -146,7 +146,7 @@ class DirtyTracker:
             else:
                 changed.append(info["rel"])  # type: ignore[arg-type]
         removed = [str(v.get("rel")) for k, v in base_files.items() if k not in current]
-        if refreshed:
+        if refreshed and refresh_baseline:
             self._save(base_files)  # remember touch-only files so they are not re-hashed next time
         return {
             "baseline": True,

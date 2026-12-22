@@ -1,8 +1,6 @@
-mcp==1.6.0
-google-generativeai==0.4.1
-pythonnet==3.0.3
-PyYAML==6.0.1
-pydantic==2.6.4
-PySide6==6.7.2
+# Windows x64. The stdio server implements its own MCP transport.
+pythonnet==3.1.0
+pywin32>=306; sys_platform == "win32"
+PyYAML>=6.0.2,<7
 asyncua==2.0.1
 python-snap7==3.0.0

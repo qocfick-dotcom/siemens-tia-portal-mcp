@@ -13,17 +13,10 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from src.app_paths import bootstrap_user_data, get_app_root
 from src.mcp.protocol import SuperPLCProtocol
-from src.mcp.prompts import SuperPLCPrompts
-from src.mcp.resources import SuperPLCResources
-from src.mcp.server import SuperPLCMCPServer
-from src.mcp.runtime import MCPRuntime
-from src.mcp_stdio import MCPStdioLoop
-from src.services.mcp_services import MCPServices
-from src.tia_manager import TiaManager
 
 
 MCP_SERVER_NAME = "superplc_mcp"
-MCP_SERVER_VERSION = "2.0.0"
+MCP_SERVER_VERSION = "3.1.0"
 
 
 def configure_stdio_encoding() -> None:
@@ -60,6 +53,15 @@ def _load_instructions() -> str:
 
 
 def build_components():
+    from src.mcp.prompts import SuperPLCPrompts
+    from src.mcp.resources import SuperPLCResources
+    from src.mcp.server import SuperPLCMCPServer
+    from src.mcp.runtime import MCPRuntime
+    from src.mcp_broker import HEALTH_SPEC
+    from src.mcp.queries import PUBLIC_SPECS
+    from src.services.mcp_services import MCPServices
+    from src.tia_manager import TiaManager
+
     manager = TiaManager()
     runtime = MCPRuntime(lambda: manager, tia_manager=manager)
     core = SuperPLCMCPServer(None)
@@ -68,7 +70,7 @@ def build_components():
     resources = SuperPLCResources(PROJECT_ROOT)
     prompts = SuperPLCPrompts().list_prompts()
     protocol = SuperPLCProtocol(
-        services.list_tools(),
+        [*services.list_tools(), HEALTH_SPEC, *PUBLIC_SPECS],
         [{"uri": doc.uri, "name": doc.title, "description": doc.description} for doc in resources.iter_docs()],
         prompts,
         server_version=MCP_SERVER_VERSION,
@@ -81,17 +83,15 @@ def main() -> int:
     configure_stdio_encoding()
 
     parser = argparse.ArgumentParser(description="SuperPLC MCP server")
-    parser.add_argument("--stdio", action="store_true", help="Run the MCP server over stdio")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--stdio", action="store_true", help="Bridge this MCP client to the per-user broker")
+    mode.add_argument("--service", action="store_true", help="Run the singleton broker")
+    mode.add_argument("--service-status", action="store_true", help="Inspect the broker without starting it")
+    mode.add_argument("--stop-if-idle", action="store_true", help="Stop only a disconnected idle broker")
+    mode.add_argument("--resolve-event", metavar="EVENT_ID", help="Mark an interrupted change reviewed after checking the actual outcome")
     parser.add_argument("--inspect", action="store_true", help="Print capabilities and exit")
     parser.add_argument("--capabilities", action="store_true", help="Alias for --inspect")
     args = parser.parse_args()
-
-    try:
-        ensure_runtime_ready()
-        core, services, resources, prompts, protocol = build_components()
-    except Exception as exc:
-        print(f"[superplc-mcp] startup failed: {exc}", file=sys.stderr)
-        return 1
 
     if args.inspect or args.capabilities:
         print(json.dumps({
@@ -102,23 +102,22 @@ def main() -> int:
         }, ensure_ascii=False, indent=2))
         return 0
 
-    if args.stdio or not (args.inspect or args.capabilities):
-        loop = MCPStdioLoop(
-            protocol=protocol,
-            tool_handler=services.call_tool,
-            resource_handler=lambda uri: {"contents": [{"uri": uri, "text": resources.read(uri) or ""}]} if uri else None,
-            prompt_handler=lambda name, params: {"description": name, "messages": [{"role": "assistant", "content": {"type": "text", "text": "请先读取 block，再执行分析。"}}]},
-            server_version=MCP_SERVER_VERSION,
-        )
+    from src.mcp_broker import Endpoint, run_service, serve_stdio
+    if args.service:
+        def build():
+            ensure_runtime_ready()
+            return build_components()
+        return run_service(build, MCP_SERVER_VERSION)
+    if args.service_status or args.stop_if_idle or args.resolve_event is not None:
+        command = "resolve" if args.resolve_event is not None else "stop" if args.stop_if_idle else "status"
         try:
-            loop.serve()
-        finally:
-            try:
-                core.runtime.get_manager().close_runtime()
-            except Exception:
-                pass
-        return 0
-
+            result = Endpoint().exchange({"control": command, "event_id": args.resolve_event},
+                                         start=False, timeout=5)
+        except Exception as exc:
+            result = {"ok": False, "message": str(exc)}
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result.get("ok") else 1
+    serve_stdio()
     return 0
 
 
