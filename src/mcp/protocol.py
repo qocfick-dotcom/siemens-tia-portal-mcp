@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
+MCP_SERVER_VERSION = "3.2.0"
+
 
 class SuperPLCProtocol:
     def __init__(
@@ -10,7 +12,7 @@ class SuperPLCProtocol:
         resources: List[Dict[str, Any]],
         prompts: List[Dict[str, Any]],
         *,
-        server_version: str = "1.1.0",
+        server_version: str = MCP_SERVER_VERSION,
         instructions: str = "",
     ):
         self._instructions = str(instructions or "")

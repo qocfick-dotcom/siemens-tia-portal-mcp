@@ -1383,7 +1383,7 @@ class TiaApiFacade:
         "ext_vci_fix_mappings": ("vci_fix_mappings", ("workspace_name", "items", "dry_run", "confirmation")),
         "ext_vci_initialize_status": ("vci_initialize_status", ("workspace_name", "local_path", "relative_paths", "dry_run", "confirmation")),
         "ext_vci_rebuild_workspace": ("vci_rebuild_workspace", ("workspace_name", "local_path", "dry_run", "confirmation", "initialize_unknown")),
-        "ext_change_transaction": ("change_transaction", ("workspace_name", "local_path", "relative_paths", "dry_run", "confirmation", "compile", "backup", "use_transaction", "force", "auto_detect", "expected_digest", "require_all_changed")),
+        "ext_change_transaction": ("change_transaction", ("workspace_name", "local_path", "relative_paths", "dry_run", "confirmation", "compile", "backup", "use_transaction", "force", "auto_detect", "expected_digest", "require_all_changed", "create_blocks")),
         "ext_vci_dirty_files": ("vci_dirty_files", ("local_path",)),
         "ext_vci_prepare_edit": ("vci_prepare_edit", ("workspace_name", "local_path", "block_names", "relative_paths", "dry_run")),
         "ext_fingerprint": ("fingerprint", ("address", "mode_name", "pc_interface_name", "pc_interface_number", "save_path", "compare_with")),

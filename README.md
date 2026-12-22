@@ -1,10 +1,16 @@
-# SuperPLC 3.1.1 · Siemens TIA Portal MCP
+# SuperPLC 3.2.0 · Siemens TIA Portal MCP
 
 **从“谁写了这个变量”到“这三处修改是否已经进了博途”，让 AI 直接拿到工程证据。**
 
 在 Windows 上把 TIA Portal 接入 Codex、Cursor 等 MCP 客户端。按实际项目查询块、读源码、追交叉引用，按授权范围同步 VCI、编译、保存并回比。也可通过 S7、OPC UA 读取运行值和质量。
 
 [下载 3.1.1](https://github.com/qocfick-dotcom/siemens-tia-portal-mcp/releases/tag/v3.1.1) · [安装与升级](#安装与升级) · [一次同步](#一次同步) · [联测与分段计时](docs/FIELDLINK.md) · [后台与恢复](#后台与恢复)
+
+## 3.2 新增 V20 LAD 工具
+
+可以在本地手写梯形图，生成原生 LAD FC XML，按网络查看接线、修改一段、校验和比较博途回读结果。需要导入新块时，`superplc_import_blocks` 在已绑定的离线工程中检查冲突、导入、编译、回读、建立 VCI 映射、保存并回比。已有映射仍用 `superplc_change_transaction`。
+
+参阅 [LAD 图稿示例、6 个工具和导入边界](docs/LAD.md)。上述能力随 3.2.0 源码提供。上方 3.1.1 下载包不含这些工具。
 
 ## 一条手机消息，改三块程序，拿到三份回比结果
 
@@ -90,7 +96,7 @@ py -3.14 -m venv env
 .\env\Scripts\python.exe -m src.mcp_main --inspect
 ```
 
-自检应显示 `superplc_mcp` 和 `3.1.1`。MCP 握手提供 **137 个工具**。仓库原名 `superplc-mcp`，已有客户端可继续使用 `superplc` 和原 Python 入口。
+自检应显示 `superplc_mcp` 和 `3.2.0`。MCP 握手提供 **143 个工具**。仓库原名 `superplc-mcp`，已有客户端可继续使用 `superplc` 和原 Python 入口。
 
 访问工程需要已授权的 TIA Portal、Openness 和相应的 Windows 用户组权限。Siemens DLL、手册与 PublicAPI XSD 不随仓库分发。需要 LAD/FBD/GRAPH 分析时，从自己的 TIA 安装获取对应版本并放到 `schema/PublicAPI/`。`.cursor/` 中的技能与规则为可选示例，`<PLC_TOOLS_DIR>` 指项目方已有的工具目录。
 

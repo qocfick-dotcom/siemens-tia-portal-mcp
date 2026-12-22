@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any, Dict
 
 from src.mcp.runtime import MCPRuntime
+from src.mcp.protocol import MCP_SERVER_VERSION
 from src.mcp.safety import MCPSafetyGate
 from src.mcp.tools import SuperPLCMCPTools
 
@@ -20,15 +21,15 @@ class SuperPLCMCPServer:
     def capabilities(self) -> Dict[str, Any]:
         return {
             "serverName": "superplc-mcp",
-            "version": "1.2.0",
+            "version": MCP_SERVER_VERSION,
             "protocol": "mcp",
             "tools": self.tools.list_tools(),
             "runtime": self.runtime.snapshot(),
             "groups": {
                 "connection": ["superplc_scan_processes", "superplc_connect", "superplc_status"],
                 "project": ["superplc_project_tree"],
-                "read": ["superplc_read_block", "superplc_read_hmi"],
-                "write": ["superplc_write_scl_block", "superplc_patch_lad_network"],
+                "read": ["superplc_read_block", "superplc_read_hmi", "superplc_lad_read", "superplc_lad_compare", "superplc_lad_validate"],
+                "write": ["superplc_write_scl_block", "superplc_lad_write", "superplc_lad_patch", "superplc_import_blocks"],
                 "compile": ["superplc_compile"],
                 "online": [
                     "superplc_online_configuration",

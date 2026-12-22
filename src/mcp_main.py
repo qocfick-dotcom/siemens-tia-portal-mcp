@@ -12,11 +12,10 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.app_paths import bootstrap_user_data, get_app_root
-from src.mcp.protocol import SuperPLCProtocol
+from src.mcp.protocol import MCP_SERVER_VERSION, SuperPLCProtocol
 
 
 MCP_SERVER_NAME = "superplc_mcp"
-MCP_SERVER_VERSION = "3.1.1"
 
 
 def configure_stdio_encoding() -> None:

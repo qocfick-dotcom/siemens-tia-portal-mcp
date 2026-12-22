@@ -81,6 +81,7 @@ class MCPStdioLoop:
         "superplc_vci_rebuild_workspace": 1800.0,
         "superplc_vci_initialize_status": 600.0,
         "superplc_change_transaction": 1800.0,
+        "superplc_import_blocks": 1800.0,
         "superplc_vci_prepare_edit": 600.0,
         "superplc_xref": 300.0,
         "superplc_unused_tags": 900.0,

@@ -38,7 +38,8 @@ ENGINEERING = frozenset(
         "hw_read_module_addresses",
     )
 )
-LOCAL = {"superplc_vci_dirty_files": "local"}
+LOCAL = dict.fromkeys(("superplc_vci_dirty_files", "superplc_lad_read",
+                       "superplc_lad_compare", "superplc_lad_validate"), "local")
 ASYNC_READ = ENGINEERING | RUNTIME.keys() | LOCAL.keys() | {"superplc_snapshot"}
 # Offline compilation may coexist with independent read-only transports.
 OVERLAP = ASYNC_READ | {"superplc_compile", "superplc_hmi_compile", "superplc_vci_compare_workspace"}

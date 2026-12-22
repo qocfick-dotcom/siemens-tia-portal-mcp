@@ -1024,6 +1024,7 @@ class TiaEngineeringExtService:
         auto_detect: bool = False,
         expected_digest: str = "",
         require_all_changed: bool = False,
+        create_blocks: bool = False,
     ) -> Dict[str, Any]:
         """Plan and synchronize the named files in one call, then compile, save and verify."""
         from src.vci_dirty_tracker import DirtyTracker
@@ -1031,12 +1032,16 @@ class TiaEngineeringExtService:
         root = Path(local_path)
         if not workspace_name.strip() or not root.is_absolute():
             raise ValueError("Need a workspace name and absolute workspace root")
-        if any(type(flag) is not bool for flag in (dry_run, compile, backup, use_transaction, force, auto_detect, require_all_changed)):
+        if any(type(flag) is not bool for flag in (dry_run, compile, backup, use_transaction, force,
+                                                   auto_detect, require_all_changed, create_blocks)):
             raise ValueError("Expected boolean sync options")
         if relative_paths is not None and (not isinstance(relative_paths, list)
                 or any(not isinstance(p, str) or not p.strip() for p in relative_paths)):
             raise ValueError("Expected explicit file paths")
         paths = list(dict.fromkeys(relative_paths or ()))
+        if create_blocks and (not paths or len(paths) != len(relative_paths) or auto_detect
+                              or force or not compile or not use_transaction):
+            return dict(status="validation_failed", error="Import requires explicit unique files, transaction and compile")
         # A normal apply is explicit, scoped and reversible. Legacy confirmations
         # still work. Never silently broaden an ordinary request to recovery.
         if not dry_run and confirmation != CONFIRM_CHANGE_TRANSACTION and (
@@ -1104,12 +1109,38 @@ class TiaEngineeringExtService:
                     return False
                 if actual in remaining:
                     remaining.remove(actual)
+                elif create_blocks:
+                    from src.lad.import_blocks import _key
+                    matches = [p for p in remaining if _key(actual) == _key(p)]
+                    if len(matches) != 1:
+                        return False
+                    remaining.remove(matches[0])
                 else:
                     matches = [p for p in remaining if vci_paths_equivalent(actual, p, root)]
                     if len(matches) != 1:
                         return False
                     remaining.remove(matches[0])
             return not remaining
+
+        if create_blocks:
+            from src.lad.import_blocks import NewBlockBatch
+            try:
+                new = NewBlockBatch(self, root, report)
+                new.plan(expected_digest, backup)
+                if dry_run:
+                    phase(None)
+                    return dict(report, status="dry_run_ok")
+                if backup:
+                    phase("backup")
+                    report["backup_dir"] = self._backup(root, paths)
+            except Exception as exc:
+                phase(None)
+                return dict(report, status="preflight_failed", error=str(exc))
+            phase("import")
+            if not new.apply():
+                phase(None)
+                return report
+            return self._finish_change(report, root, phase, complete, compile, use_transaction, new)
 
         def snapshot():
             result = {}
@@ -1244,6 +1275,12 @@ class TiaEngineeringExtService:
         if not report["changed"]:
             phase(None)
             return dict(report, status="nothing_to_push")
+        return self._finish_change(report, root, phase, complete, compile, use_transaction)
+
+    def _finish_change(self, report, root, phase, complete, compile, use_transaction, new=None):
+        from src.vci_dirty_tracker import DirtyTracker
+        paths = report["relative_paths"]
+        workspace_name = report["workspace_name"]
         try:
             if compile:
                 from src.tia_code_transform_service import compile_result_ok
@@ -1267,6 +1304,9 @@ class TiaEngineeringExtService:
                     else []
                 )
                 compile_ok = compile_result_ok(compile_result) if isinstance(compile_result, dict) else False
+                if new is not None:
+                    compile_ok = (compile_ok and compile_result.get("error_count") == 0
+                                  and str(compile_result.get("state")).lower() in {"success", "ok", "warning", "warnings"})
             else:
                 compile_ok = True
             if not compile_ok:
@@ -1275,6 +1315,9 @@ class TiaEngineeringExtService:
                               error="Changes committed in TIA, compilation failed. Not saved. Inspect diagnostics before editing.")
                 DirtyTracker(root).forget(paths)
                 return report
+            if new is not None:
+                phase("verify_and_map")
+                new.verify_and_map()
             phase("save")
             save = self._vci._save_project()
             report["save"] = save
@@ -1288,6 +1331,8 @@ class TiaEngineeringExtService:
                 if item.get("classification") != "equal"
             ]
             verified = compare.get("status", "dry_run") == "dry_run" and complete(compare) and not not_equal
+            if new is not None:
+                new._unchanged()
             report["post_compare"] = {
                 "not_equal": not_equal,
                 "checked": len(compare.get("items", [])),
@@ -1307,7 +1352,7 @@ class TiaEngineeringExtService:
             report.update(status="changed_unverified", error=f"Post-commit verification failed: {exc}")
             DirtyTracker(root).forget(paths)
             return report
-        if use_transaction:
+        if use_transaction and new is None:
             report["undo_hint"] = (
                 "In TIA Portal the whole batch is one undo entry named 'SuperPLC: push ...' until the project is closed."
             )

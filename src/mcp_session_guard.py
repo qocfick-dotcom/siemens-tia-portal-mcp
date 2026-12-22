@@ -167,7 +167,8 @@ class SharedSession:
         if changing and self.recovery:
             return failure("SESSION.REVIEW_REQUIRED", f"Reconcile prior event {self.recovery['event_id']} first.")
         scope = name.split("_")[1] if name.startswith(_RUNTIME) else "tia"
-        if name == "superplc_vci_dirty_files":
+        from src.lad.local import SPECS as lad_local
+        if name in lad_local or name == "superplc_vci_dirty_files":
             # Local-only diff never touches the portal, its handles or a device.
             return self.services.call_tool(name, args)
         if name == "superplc_s7_catalog_build_project":
@@ -190,7 +191,7 @@ class SharedSession:
         elif name.endswith(("_read", "_read_many", "_poll", "_write_preview", "_write_apply", "_disconnect")) and client not in binding:
             return failure("SESSION.TARGET_CHANGED", f"Verify superplc_{scope}_status before controlling this connection.")
 
-        if name == "superplc_change_transaction" and "expected_target" in args:
+        if name in {"superplc_change_transaction", "superplc_import_blocks"} and "expected_target" in args:
             # Bind exactly the input that the client validated, before advancing
             # the shared generation. The tools layer still enforces Offline.
             expected = dict(instance=self.instance, generation=self.epoch,

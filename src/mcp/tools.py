@@ -6,10 +6,12 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from src.mcp.schemas import DEFAULT_TOOL_SPECS, ToolSpec, artifact, base_response
+from src.lad.local import SPECS as LAD_LOCAL, run as run_lad
 
 
 # Positive list only. Low danger does not imply read-only (save, disconnect, export).
 READ_ONLY_TOOLS = frozenset({
+    "superplc_lad_read", "superplc_lad_compare", "superplc_lad_validate",
     "superplc_status", "superplc_project_tree", "superplc_read_block", "superplc_read_tag_table", "superplc_read_hmi", "superplc_xref", "superplc_unused_tags",
     "superplc_hw_read_device", "superplc_hw_read_module_addresses", "superplc_hw_list_profidrive_identifiers",
     "superplc_hmi_list", "superplc_hmi_status", "superplc_hmi_list_screens", "superplc_hmi_list_screen_templates", "superplc_hmi_list_tags",
@@ -34,6 +36,8 @@ _OPERATION_NOTES = {
 
 class SuperPLCMCPTools:
     ACTIVE_TOOLS = {
+        *LAD_LOCAL,
+        "superplc_import_blocks",
         'superplc_hmi_export_connection',
         'superplc_hmi_import_connection',
         'superplc_hmi_generate_layout',
@@ -167,6 +171,7 @@ class SuperPLCMCPTools:
 
     # MCP tool name -> TiaApiFacade action routed to TiaEngineeringExtService.
     EXTENSION_TOOL_ACTIONS = {
+        "superplc_import_blocks": "ext_change_transaction",
         "superplc_xref": "ext_cross_references",
         "superplc_unused_tags": "ext_unused_tags",
         "superplc_db_start_values": "ext_db_start_values",
@@ -490,6 +495,7 @@ class SuperPLCMCPTools:
             "superplc_vci_initialize_status",
             "superplc_vci_rebuild_workspace",
             "superplc_change_transaction",
+            "superplc_import_blocks",
         }
         dry_run_default_false = {
             "superplc_hw_create_device",
@@ -585,6 +591,7 @@ class SuperPLCMCPTools:
             "superplc_vci_initialize_status",
             "superplc_vci_rebuild_workspace",
             "superplc_change_transaction",
+            "superplc_import_blocks",
             "superplc_vci_prepare_edit",
         }
         if name not in vci_tools:
@@ -629,10 +636,27 @@ class SuperPLCMCPTools:
             if unexpected:
                 return base_response(False, name, error=f"Unexpected query arguments: {sorted(unexpected)}")
 
+        if name in LAD_LOCAL or name == "superplc_import_blocks":
+            props = spec.input_schema["properties"]
+            types = {"string":str, "integer":int, "boolean":bool, "array":list, "object":dict}
+            missing = set(spec.input_schema["required"]) - arguments.keys()
+            bad = [k for k, v in arguments.items() if k not in props or type(v) is not types[props[k]["type"]]]
+            if missing or bad:
+                return base_response(False, name, error=f"Missing: {sorted(missing)}, invalid: {bad}")
+            if name in LAD_LOCAL:
+                try:
+                    return base_response(True, name, data={"result": run_lad(name, arguments)})
+                except Exception as exc:
+                    return base_response(False, name, error=str(exc))
+            arguments = dict(arguments, create_blocks=True)
+
         boundary_blocked = self._ensure_connection_boundary(name, arguments)
         if boundary_blocked is not None:
             return boundary_blocked
 
+        if name in {"superplc_import_blocks", "superplc_change_transaction"} and arguments.get("create_blocks"):
+            if not self._manager_has_live_plc():
+                return base_response(False, name, error="Import requires an active PLC binding. Check superplc_status.")
         blocked = self._ensure_connected(name)
         if blocked is not None:
             return blocked

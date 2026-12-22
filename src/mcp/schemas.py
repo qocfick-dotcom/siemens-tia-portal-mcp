@@ -2492,7 +2492,8 @@ CHANGE_TRANSACTION_TOOL = ToolSpec(
     description=(
         "Sync selected VCI files in one call. Pass workspace_name, absolute local_path, relative_paths "
         "and dry_run=false to apply directly. Checks Offline and conflicts internally. Unchanged files skip "
-        "push/compile/save. Optional dry_run=true returns a digest for reviewed changes."
+        "push/compile/save. Optional dry_run=true returns a digest for reviewed changes. "
+        "create_blocks=true selects new V20 LAD blocks only, never overwrites."
     ),
     input_schema={
         "type": "object",
@@ -2510,6 +2511,7 @@ CHANGE_TRANSACTION_TOOL = ToolSpec(
                               "pid":{"type":"integer"},"project":{"type":"string"},"plc":{"type":"string"}},
                 "required":["instance","generation","pid","project","plc"],"additionalProperties":False},
             "require_all_changed":{"type":"boolean","default":False,"description":"Prevent a partial selection when some files already match."},
+            "create_blocks":{"type":"boolean","default":False,"description":"Import new V20 LAD XML files only, then verify and map them."},
             "compile": {"type": "boolean", "default": True},
             "backup": {"type": "boolean", "default": False, "description":"Also copy the incoming local files."},
             "use_transaction": {"type": "boolean", "default": True},
@@ -2519,6 +2521,58 @@ CHANGE_TRANSACTION_TOOL = ToolSpec(
     },
     danger_level="high", requires_connection=True, category="vci",
 )
+
+IMPORT_BLOCKS_TOOL = ToolSpec(
+    name="superplc_import_blocks",
+    description="Create new V20 LAD FC/FBs from explicit VCI XML paths. Preview by default. Offline only. Reject existing names, numbers and mappings. Compile, read back, map, save and compare. No download.",
+    input_schema={
+        "type": "object", "additionalProperties": False,
+        "properties": {k: CHANGE_TRANSACTION_TOOL.input_schema["properties"][k] for k in (
+            "workspace_name", "local_path", "relative_paths", "dry_run", "expected_digest",
+            "expected_target", "backup", "require_all_changed")},
+        "required": ["workspace_name", "local_path", "relative_paths"],
+    },
+    danger_level="high", requires_connection=True, category="vci",
+)
+
+
+def _lad_tool(op, description, fields, required):
+    props = {
+        "source_path": {"type":"string", "description":"Absolute XML path (.lad for write)."},
+        "output_path": {"type":"string", "description":"Absolute .xml path. Only patch may update its input."},
+        "drawing": {"type":"string", "description":(
+            "Handwritten LAD, e.g. Demo 501 Example\n> Enable\n// Comment\nA ( B | /C ) : =Q\n"
+            "Series uses spaces, parallel uses |, / is NC. +Q sets, -Q resets, Dest<1 moves. "
+            "Patch takes one > network without a block header. See docs/LAD.md.")},
+        "title": {"type":"string"},
+        "dry_run": {"type":"boolean", "default":True},
+        "expected_digest": {"type":"string", "description":"Output digest from preview."},
+        "source_digest": {"type":"string", "description":"Required for in-place patch."},
+        "require_xsd": {"type":"boolean", "default":False, "description":"Fail if local V20 XSDs are missing."},
+        "network_index": {"type":"integer", "minimum":1},
+        "limit": {"type":"integer", "minimum":1, "maximum":50, "default":5},
+        "operation": {"type":"string", "enum":["insert", "replace", "delete"]},
+        "compare_with": {"type":"string", "description":"Second absolute XML path."},
+    }
+    return ToolSpec(name="superplc_lad_" + op, description=description + " Local files only, no TIA session.",
+                    input_schema={"type":"object", "properties":{k:props[k] for k in fields.split()},
+                                  "required":required.split(), "additionalProperties":False},
+                    danger_level="medium" if op in {"write", "patch"} else "low", category="lad")
+
+
+LAD_TOOL_SPECS = [
+    _lad_tool("write", "Encode a handwritten V20 LAD FC from drawing or source_path. Preview by default.",
+              "source_path drawing title output_path dry_run expected_digest require_xsd", "output_path"),
+    _lad_tool("validate", "Check V20 LAD wiring, labels and operands. Validate fragments against local XSDs when present.",
+              "source_path require_xsd", "source_path"),
+    _lad_tool("read", "Read V20 LAD networks with comments and wired conditions, starting at network 1.",
+              "source_path network_index limit", "source_path"),
+    _lad_tool("patch", "Insert before, replace or delete one numbered LAD network. Preview by default.",
+              "source_path output_path network_index operation drawing source_digest dry_run expected_digest require_xsd",
+              "source_path output_path network_index operation"),
+    _lad_tool("compare", "Compare decoded V20 LAD connections, action order, declarations and texts ignoring regenerated IDs.",
+              "source_path compare_with", "source_path compare_with"),
+]
 
 ONLINE_FINGERPRINT_TOOL = ToolSpec(
     name="superplc_online_fingerprint",
@@ -2588,6 +2642,7 @@ EXTENSION_TOOL_SPECS: List[ToolSpec] = [
     VCI_INITIALIZE_STATUS_TOOL,
     VCI_REBUILD_WORKSPACE_TOOL,
     CHANGE_TRANSACTION_TOOL,
+    IMPORT_BLOCKS_TOOL,
     ONLINE_FINGERPRINT_TOOL,
 ]
 
@@ -2602,6 +2657,7 @@ HMI_DEVELOPMENT_TOOLS = [
 ]
 
 DEFAULT_TOOL_SPECS: List[ToolSpec] = [
+    *LAD_TOOL_SPECS,
     *HMI_DEVELOPMENT_TOOLS,
     STATUS_TOOL,
     SCAN_PROCESS_TOOL,
