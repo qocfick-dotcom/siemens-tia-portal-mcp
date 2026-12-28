@@ -1,18 +1,23 @@
-# SuperPLC 3.2.0 · Siemens TIA Portal MCP
+# SuperPLC 3.5.0 · Siemens TIA Portal MCP
 
-**从“谁写了这个变量”到“这三处修改是否已经进了博途”，让 AI 直接拿到工程证据。**
+在 Windows 上将 TIA Portal 接入 Codex、Cursor 等 MCP 客户端。支持工程查询、交叉引用、LAD 编辑、定向 VCI 同步、编译、保存及回比。可通过经典 S7、OPC UA 或 Siemens Web API 查询运行数据。
 
-在 Windows 上把 TIA Portal 接入 Codex、Cursor 等 MCP 客户端。按实际项目查询块、读源码、追交叉引用，按授权范围同步 VCI、编译、保存并回比。也可通过 S7、OPC UA 读取运行值和质量。
+[下载 3.5.0](https://github.com/qocfick-dotcom/siemens-tia-portal-mcp/releases/tag/v3.5.0) · [安装与升级](#安装与升级) · [一次同步](#一次同步) · [在线工程](docs/ONLINE_TOOLS.md) · [后台与恢复](#后台与恢复)
 
-[下载 3.1.1](https://github.com/qocfick-dotcom/siemens-tia-portal-mcp/releases/tag/v3.1.1) · [安装与升级](#安装与升级) · [一次同步](#一次同步) · [联测与分段计时](docs/FIELDLINK.md) · [后台与恢复](#后台与恢复)
+## 3.5.0 更新
 
-## 3.2 新增 V20 LAD 工具
+- **博途下载配置**　[下载策略](src/download_policy.py) 覆盖 44 种配置类型。预览列出候选决策，实际执行时按阶段、选项和授权范围逐项核实并回读。支持软件程序块和报警文本库的一致性下载。无法核实的选择会中止，不自动扩大范围、重置数据或启停 CPU。
+- **工程与运行数据**　[Siemens Web API](docs/WEBAPI_RUNTIME.md) 增加优化 DB 符号读写、诊断、报警和批量回读。[经典 S7](docs/S7_RUNTIME.md) 提供 CPU 模式和质量信息，[OPC UA](docs/OPCUA_RUNTIME.md) 支持批量读取和报警事件订阅。
+- **原事件核对**　下载尚未下发、接口已返回及设备回读是不同状态。遇到中断或结果未知时，请先结合原始事件与实际状态核对。不要重复提交。
+- **设备授权**　实际 PLC 下载、面板程序传输、实时值写入等受保护操作还需要单独部署的 G97 本人确认服务。源码包不含该服务。缺少服务时这些操作会被拦截，普通离线工程工作不受此依赖限制。
+
+## V20 LAD 工具
 
 可以在本地手写梯形图，生成原生 LAD FC XML，按网络查看接线、修改一段、校验和比较博途回读结果。需要导入新块时，`superplc_import_blocks` 在已绑定的离线工程中检查冲突、导入、编译、回读、建立 VCI 映射、保存并回比。已有映射仍用 `superplc_change_transaction`。
 
-参阅 [LAD 图稿示例、6 个工具和导入边界](docs/LAD.md)。上述能力随 3.2.0 源码提供。上方 3.1.1 下载包不含这些工具。
+参阅 [LAD 图稿示例、6 个工具和导入边界](docs/LAD.md)。
 
-## 一条手机消息，改三块程序，拿到三份回比结果
+## 历史实测 · 一次修改三个程序块
 
 > 给三个工位的自动程序各追加一行测试注释。只改这三行，一次写回博途并编译、保存、回比，不下载。告诉我总用时。
 
@@ -27,7 +32,7 @@
 
 这次主要省在同步。编译反而多用了 3.47 秒。两端软件和工程冷热状态都有变化，每个组合各测一次，不能把差值全部归给某一个版本。[看第二组任务和恢复记录](docs/FIELDLINK.md#两组真机写回)
 
-## 本次更新
+## 工程同步与核验
 
 - **目标一致。** 已核实目标的客户端可带回 `expected_target` 和 `expected_digest`。共享服务在提交前检查实例、会话代次、进程、工程路径、PLC 及文件内容。目标换了，旧计划不能继续。
 - **范围一致。** 受保护的整批请求要求每个文件都待写入。若只有一部分已一致，停止并返回明细。普通同步保留原有的增量语义，整批一致仍返回 `nothing_to_push`。
@@ -82,7 +87,7 @@
 | “只改这行注释，同步到博途，不下载。” | 支持工程写回的客户端核对授权和文件范围，读取编译、保存和回比结果。保留独立审阅的客户端仍可走预演与执行两步。 |
 | “测试一次写入，确认读回值是否一致。” | 离线测试用内存 S7 区和本机 OPC UA 测试节点。分别核实旧值、预演、授权路径、写后读回和重复提交结果。 |
 
-公开版离线复核通过 **174 项核心测试、6 项模拟 S7 测试、3 项本机 OPC UA 测试和 2 项 FieldLink R10 兼容测试**。后两项覆盖工程审阅和模拟写值。上方手机实测使用离线工程，模拟测试与真机计时分开记录。
+以上计时和联测结果对应表中列出的历史版本。当前版本的本地验证可在仓库根目录执行 `.\env\Scripts\python.exe -B -X utf8 -m unittest discover -s tests`。部分集成测试需要本机 G97 代码或已安装的 Siemens PublicAPI 与 PowerShell 7。缺少前置条件时会跳过对应测试。
 
 **[查看读写样例、复现命令与测试范围 →](docs/FIELDLINK.md)**
 
@@ -96,9 +101,15 @@ py -3.14 -m venv env
 .\env\Scripts\python.exe -m src.mcp_main --inspect
 ```
 
-自检应显示 `superplc_mcp` 和 `3.2.0`。MCP 握手提供 **143 个工具**。仓库原名 `superplc-mcp`，已有客户端可继续使用 `superplc` 和原 Python 入口。
+自检应显示 `superplc_mcp` 和 `3.5.0`。MCP 握手提供 **171 个工具**。仓库原名 `superplc-mcp`，已有客户端可继续使用 `superplc` 和原 Python 入口。
 
 访问工程需要已授权的 TIA Portal、Openness 和相应的 Windows 用户组权限。Siemens DLL、手册与 PublicAPI XSD 不随仓库分发。需要 LAD/FBD/GRAPH 分析时，从自己的 TIA 安装获取对应版本并放到 `schema/PublicAPI/`。`.cursor/` 中的技能与规则为可选示例，`<PLC_TOOLS_DIR>` 指项目方已有的工具目录。
+
+### 设备操作依赖
+
+公开版从运行 MCP 的 Python 环境读取受信的 G97 后端。使用上面的虚拟环境时，入口是 `env\fieldlink-g97\g97.py`。部署方需单独提供与 `require_owner` 和 `finish` 接口兼容的本人确认服务，并保护其文件权限。不要从工程文件、聊天消息或不受信任的目录加载授权代码。工具的预览令牌和确认参数不能代替本人确认。
+
+[KTP900 面板传输](docs/HMI_TRANSFER_V18_KTP900.md) 还需另行配置已验证的辅助程序。下载的 `stop_before` 和 `start_after` 必须保持 `false`，启停须独立授权。更新代码后，请在维护窗口检查实际运行的后台版本。
 
 ### MCP 客户端配置
 
@@ -147,7 +158,7 @@ TIA V20 优先使用 `Workspace.MappedObjects`、`MappedObject.GetStatus()` 和
 
 ## 专项说明
 
-[经典 S7](docs/S7_RUNTIME.md) · [OPC UA](docs/OPCUA_RUNTIME.md) · [HMI 传输](docs/HMI_TRANSFER_V18_KTP900.md) · [事件与诊断](docs/MCP_HEALTH_AND_EXPERIENCE.md)
+[Siemens Web API](docs/WEBAPI_RUNTIME.md) · [经典 S7](docs/S7_RUNTIME.md) · [OPC UA](docs/OPCUA_RUNTIME.md) · [HMI 传输](docs/HMI_TRANSFER_V18_KTP900.md) · [事件与诊断](docs/MCP_HEALTH_AND_EXPERIENCE.md)
 
 ## 许可证
 

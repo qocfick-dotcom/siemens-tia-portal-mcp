@@ -379,7 +379,9 @@ class TiaEngineeringExtService:
 
     def _member_snapshot(self, path: str, member: Any) -> Dict[str, Any]:
         out: Dict[str, Any] = {"path": path, "native_name": self._s(getattr(member, "Name", ""))}
-        for attr, key in (("DataTypeName", "data_type"), ("StartValue", "start_value"), ("Retain", "retain"), ("ExternalWritable", "external_writable")):
+        for attr, key in (("DataTypeName", "data_type"), ("StartValue", "start_value"), ("Retain", "retain"),
+                          ("ExternalWritable", "external_writable"), ("ExternalAccessible", "external_accessible"),
+                          ("ExternalVisible", "external_visible"), ("Snapshot", "saved_snapshot")):
             try:
                 out[key] = self._s(member.GetAttribute(attr))
             except Exception:

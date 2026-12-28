@@ -12,6 +12,7 @@ from concurrent.futures import Future, TimeoutError
 from typing import Any, Dict, Optional
 
 from src.mcp.scheduler import Scheduler
+from src.mcp.webapi import WEB_CHANGES
 from src.mcp.errors import ErrorDescriptor, classify_error
 from src.mcp.observability import EventRecorder, bind_event, get_event_recorder
 
@@ -241,7 +242,7 @@ class MCPStdioLoop:
             tool=name,
             request_id=request_id,
             timeout_seconds=timeout_seconds,
-            arguments=arguments,
+            arguments="<redacted>" if name in WEB_CHANGES or name in {"superplc_webapi_connect", "superplc_webapi_query"} else arguments,
         )
         try:
             future, busy = self.scheduler.submit(

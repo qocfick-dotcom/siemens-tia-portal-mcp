@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-MCP_SERVER_VERSION = "3.2.0"
+MCP_SERVER_VERSION = "3.5.0"
 
 
 class SuperPLCProtocol:

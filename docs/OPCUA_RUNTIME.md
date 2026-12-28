@@ -1,7 +1,10 @@
 # SuperPLC OPC UA runtime tools
 
+OPC UA writes require a separate G97 owner decision in addition to the preview and confirmation parameter. See [deployment requirements](../README.md#设备操作依赖).
+
 OPC UA remains the secure/symbolic runtime option. Classic S7 PUT/GET is now the
-default for I/Q/M and standard DB commissioning; PLC Web API is not enabled.
+default for I/Q/M and standard DB commissioning. [PLC Web API](WEBAPI_RUNTIME.md)
+has its own session for diagnostics, symbolic reads, verified writes and management.
 
 OPC UA is independent of TIA Portal Openness: Openness continues to handle engineering
 operations, while OPC UA supplies live process values and controlled writes.
@@ -75,6 +78,13 @@ through the `superplc_s7_*` tools.
 - `read_many` supports at most 500 NodeIds per call.
 - Default minimum publishing interval is 50 ms and minimum sampling interval is 20 ms.
 - A `Good` status is required before treating a value as valid process data.
+- `read_many` issues a multi-node Value read. Only browse and display names are cached,
+  scoped to the current session. Value quality and available timestamps belong to each row.
+- `superplc_opcua_subscribe_alarms` subscribes to future events on an A&C-capable
+  server. The default source is Server (`i=2253`). Use `superplc_opcua_poll` and
+  `superplc_opcua_unsubscribe` with the subscription ID. This does not acknowledge
+  conditions or request a refresh. For current alarms use an explicitly verified
+  Web API session with `superplc_webapi_alarms` on supported CPUs.
 
 This release does not implement force activation, breakpoints, single-step execution,
 LAD/FBD power flow, or automatic tag exposure in the PLC OPC UA server configuration.

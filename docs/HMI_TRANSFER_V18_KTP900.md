@@ -1,5 +1,7 @@
 # HMI Transfer V18 / KTP900 test scaffold
 
+Transfer and cancellation each require their own G97 owner decision. See [deployment requirements](../README.md#设备操作依赖).
+
 SuperPLC exposes a fail-closed transfer workflow for TIA Portal V18 Classic
 Basic/Comfort panels whose connected device identity contains `KTP900`.
 

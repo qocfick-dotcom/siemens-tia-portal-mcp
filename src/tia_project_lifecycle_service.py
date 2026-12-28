@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shutil
+import subprocess
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -189,6 +192,54 @@ class TiaProjectLifecycleService:
         self.manager._connection_mode = None
         self.manager._owned_portal = False
 
+    @staticmethod
+    def _launch_desktop_project(project_file: Path) -> None:
+        """Use the installed Portal file association in the Windows desktop session."""
+        import ctypes
+
+        command = ctypes.create_unicode_buffer(32768)
+        size = ctypes.c_ulong(len(command))
+        # ASSOCSTR_EXECUTABLE. Do not dispatch an engineering file to an unrelated app.
+        result = ctypes.windll.shlwapi.AssocQueryStringW(
+            0, 2, project_file.suffix, None, command, ctypes.byref(size)
+        )
+        program = Path(command.value)
+        if (result or not program.is_file() or program.name.lower() != "siemens.automation.portal.exe"
+                or program.parent.parent.name.lower() != "portal v20"):
+            raise RuntimeError("Windows 未将 .ap20 关联到博途 V20，未启动工程。")
+        subprocess.Popen(
+            [str(Path(os.environ["SystemRoot"]) / "explorer.exe"), str(project_file)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+
+    def _open_desktop_project(self, tia, project_file: Path, target_plc_name):
+        # V20's S7DOS modules can fail to load in a Portal process started by
+        # the broker. Launch once through Explorer, then use the normal attach.
+        from src.mcp_handover import matches_project
+
+        def matching():
+            return [int(p.Id) for p in tia.TiaPortal.GetProcesses()
+                    if matches_project(p.ProjectPath, project_file)]
+
+        ids = matching()
+        if not ids:
+            self._launch_desktop_project(project_file)
+            deadline = time.monotonic() + 95
+            while not ids and time.monotonic() < deadline:
+                time.sleep(0.5)
+                ids = matching()
+        if len(ids) != 1:
+            raise RuntimeError("无法唯一核实博途已打开的工程。请查看原窗口，未再次启动。")
+        bound, message = self.manager.connect(target_pid=ids[0], target_plc_name=target_plc_name)
+        if self.manager.project is None:
+            raise RuntimeError(message)
+        if (self.manager._current_connect_pid != ids[0]
+                or Path(str(self.manager.project.Path)) != project_file):
+            self._dispose_portal()
+            raise RuntimeError("附加后的工程路径或进程已变化，已解除附加。")
+        return bound, message
+
     def open_project(
         self,
         project_path: str,
@@ -213,6 +264,14 @@ class TiaProjectLifecycleService:
                 "Already attached to a running TIA UI session. "
                 "Close it or pass force=true to dispose and open the file programmatically."
             )
+
+        if (with_ui and getattr(self.manager, "shared_broker", False)
+                and self.manager.portal is None and project_file.suffix.lower() == ".ap20"
+                and version in {"20", "20.0"}):
+            import Siemens.Engineering as tia
+
+            bound, message = self._open_desktop_project(tia, project_file, target_plc_name)
+            return self._open_result(project_file, version, bound, message)
 
         if self.manager.portal is not None:
             try:
@@ -257,7 +316,9 @@ class TiaProjectLifecycleService:
         plc_ok, plc_msg = self._bind_plc_software(target_plc_name=target_plc_name)
         if plc_ok:
             self.manager.sync_connection(online=True)
+        return self._open_result(project_file, version, plc_ok, plc_msg)
 
+    def _open_result(self, project_file, version, plc_ok, plc_msg):
         return {
             "status": "opened",
             "project_path": str(project_file),

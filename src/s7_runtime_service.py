@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+
+from src.device_guard import Blocked, Changed, Operation, Unverified, canonical, digest
 import secrets
 import socket
 import struct
@@ -8,11 +10,16 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional
 
 
+_READ_ONLY_SIZES = {
+    "LINT": 8, "ULINT": 8, "LWORD": 8, "WCHAR": 2, "LTIME": 8,
+    "DATE": 2, "TOD": 4, "DT": 8, "DTL": 12, "LTOD": 8, "LDT": 8,
+}
 _TYPE_SIZES = {
+    **_READ_ONLY_SIZES,
     "BOOL": 1,
     "BYTE": 1,
     "SINT": 1,
@@ -28,6 +35,59 @@ _TYPE_SIZES = {
     "TIME": 4,
     "LREAL": 8,
 }
+
+
+def _read_only(dtype: str) -> bool:
+    return dtype in _READ_ONLY_SIZES or dtype.startswith("WSTRING[")
+
+
+def _decode_extended(dtype: str, data: bytes) -> str:
+    # Classic S7 (standard block access) uses big endian. Decimal strings keep
+    # 64-bit integers exact when they pass through JavaScript MCP clients.
+    if dtype in ("LINT", "ULINT", "LWORD", "LTIME"):
+        return str(int.from_bytes(data, "big", signed=dtype in ("LINT", "LTIME")))
+    if dtype == "WCHAR":
+        return bytes(data).decode("utf-16-be")
+    if dtype.startswith("WSTRING["):
+        maximum, used = struct.unpack_from(">HH", data)
+        if maximum != int(dtype[8:-1]) or used > maximum:
+            raise ValueError("WSTRING length or declared capacity does not match its header.")
+        return bytes(data[4:4 + used * 2]).decode("utf-16-be")
+    if dtype == "DATE":
+        day = date(1990, 1, 1) + timedelta(days=int.from_bytes(data, "big"))
+        if day.year > 2168:
+            raise ValueError("DATE beyond 2168-12-31.")
+        return day.isoformat()
+    if dtype in ("TOD", "LTOD"):
+        digits = 3 if dtype == "TOD" else 9
+        seconds, fraction = divmod(int.from_bytes(data, "big"), 10 ** digits)
+        if seconds >= 86400:
+            raise ValueError(f"Invalid {dtype} time of day.")
+        return f"{seconds // 3600:02}:{seconds // 60 % 60:02}:{seconds % 60:02}.{fraction:0{digits}d}"
+    if dtype == "DT":
+        # The final byte combines the last millisecond digit and the weekday.
+        digits = data.hex()
+        if not digits.isdigit() or not 1 <= int(digits[-1]) <= 7:
+            raise ValueError("Invalid DATE_AND_TIME BCD or weekday.")
+        year, month, day, hour, minute, second = (int(digits[i:i + 2]) for i in range(0, 12, 2))
+        year += 1900 if year >= 90 else 2000
+        return datetime(year, month, day, hour, minute, second).isoformat() + "." + digits[12:15]
+    if dtype == "DTL":
+        year, month, day, weekday, hour, minute, second, ns = struct.unpack(">H6BI", data)
+        stamp = datetime(year, month, day, hour, minute, second)
+        if not 1 <= weekday <= 7 or ns >= 10**9 or year < 1970:
+            raise ValueError("Invalid DTL field.")
+        if (stamp, ns) > (datetime(2262, 4, 11, 23, 47, 16), 854775807):
+            raise ValueError("DTL exceeds the S7 time range.")
+    elif dtype == "LDT":
+        ticks = int.from_bytes(data, "big", signed=True)
+        if ticks < 0:
+            raise ValueError("Invalid LDT before 1970.")
+        seconds, ns = divmod(ticks, 10**9)
+        stamp = datetime(1970, 1, 1) + timedelta(seconds=seconds)
+    else:
+        raise ValueError(f"Unsupported S7 data type: {dtype}")
+    return f"{stamp.isoformat()}.{ns:09}"
 
 
 def _utc_now() -> str:
@@ -69,6 +129,7 @@ class Snap7Transport:
     def __init__(self) -> None:
         import snap7
 
+        self.driver_version = str(getattr(snap7, "__version__", ""))
         self.client = snap7.Client()
 
     def connect(self, address: str, rack: int, slot: int, tcp_port: int) -> None:
@@ -101,17 +162,93 @@ class Snap7Transport:
             self._area(area), int(db_number), int(start), bytearray(data)
         )
 
+    def _cpu_mode(self) -> Dict[str, Any]:
+        # The driver's get_cpu_state() folds STARTUP, HOLD and DEFECT into STOP.
+        # Reuse its parser on a single checked record and preserve the actual mode.
+        # https://python-snap7.readthedocs.io/en/3.5.0/API/szl.html
+        from snap7.szl import parse_cpu_state_szl
+
+        szl = self.client.read_szl(0x0424, 0)
+        if szl.Header.LengthDR != 24 or bytes(szl.Data[:4]) != struct.pack(">HH", 20, 1):
+            raise ValueError("Malformed S7 operating mode record (SZL 0x0424).")
+        code = szl.Data[7] & 0x0F
+        mode = {
+            1: "STOP", 2: "STOP", 3: "STOP", 4: "STOP", 5: "STARTUP",
+            7: "STARTUP", 8: "RUN", 10: "HOLD", 13: "DEFECT",
+        }.get(code)
+        if mode is None:
+            raise ValueError(f"Unknown S7 operating mode code: {code}.")
+        state = parse_cpu_state_szl(szl)
+        if state != ("S7CpuStatusRun" if mode == "RUN" else "S7CpuStatusStop"):
+            raise ValueError("Inconsistent S7 operating mode.")
+        return {
+            "cpu_state": state,
+            "operating_mode": mode,
+            "cpu_state_quality": "Good",
+            "cpu_state_collapsed": mode not in ("RUN", "STOP"),
+        }
+
     def diagnostics(self) -> Dict[str, Any]:
-        result: Dict[str, Any] = {}
+        result: Dict[str, Any] = {
+            "driver_version": self.driver_version,
+            "cpu_state": "S7CpuStatusUnknown",
+            "operating_mode": "UNKNOWN",
+            "cpu_state_quality": "Bad",
+            "cpu_state_source": "S7.SZL.0x0424",
+            "identity": {},
+        }
+        # 3.0.0 unconditionally returned RUN and had unreliable SZL decoders.
+        # Do not trust diagnostics from a stale installation or unknown layout.
+        match = re.fullmatch(r"3\.(\d+)\.\d+", self.driver_version)
+        if not match or int(match[1]) < 9:
+            result["cpu_state_error"] = "Unsupported python-snap7. Install the version pinned in requirements.txt."
+            result["cpu_state_observed_at"] = None
+            result["cpu_state_source"] = None
+            return result
+        try:
+            result.update(self._cpu_mode())
+        except Exception as exc:
+            result["cpu_state_error"] = str(exc)
+        result["cpu_state_observed_at"] = _utc_now()
+
+        def text_field(raw: bytes) -> Optional[str]:
+            return raw.decode("latin-1").strip(" \x00") or None
+
         for key, method_name in (
             ("cpu_info", "get_cpu_info"),
             ("order_code", "get_order_code"),
             ("cp_info", "get_cp_info"),
             ("pdu_length", "get_pdu_length"),
-            ("cpu_state", "get_cpu_state"),
+            ("plc_datetime", "get_plc_datetime"),
         ):
             try:
-                result[key] = str(getattr(self.client, method_name)())
+                value = getattr(self.client, method_name)()
+                if key == "cpu_info":
+                    result["identity"].update(
+                        module_type=text_field(value.ModuleTypeName),
+                        serial_number=text_field(value.SerialNumber),
+                        station_name=text_field(value.ASName),
+                        module_name=text_field(value.ModuleName),
+                    )
+                elif key == "order_code":
+                    version = (value.V1, value.V2, value.V3)
+                    value = text_field(value.OrderCode)
+                    result["identity"].update(
+                        order_code=value,
+                        firmware_version=".".join(map(str, version)) if any(version) else None,
+                    )
+                elif key == "cp_info":
+                    result["communication"] = {
+                        "max_pdu_length": value.MaxPduLength,
+                        "max_connections": value.MaxConnections,
+                        "max_mpi_rate": value.MaxMpiRate,
+                        "max_bus_rate": value.MaxBusRate,
+                    }
+                elif key == "plc_datetime":
+                    # No timezone inference from the engineering PC's locale.
+                    value = value.isoformat()
+                    result["plc_datetime_observed_at"] = _utc_now()
+                result[key] = str(value) if value is not None else None
             except Exception as exc:
                 result[key] = {"error": str(exc)}
         return result
@@ -136,6 +273,7 @@ class S7RuntimeService:
         self._catalog: Dict[str, Dict[str, Any]] = {}
         self._write_allowlist: Dict[str, Dict[str, Any]] = {}
         self._write_tokens: Dict[str, Dict[str, Any]] = {}
+        self._generation = ""
         self._watches: Dict[str, Dict[str, Any]] = {}
         self._closed = False
 
@@ -199,6 +337,13 @@ class S7RuntimeService:
         if not address:
             raise ValueError("PLC address is required.")
         with self._lock:
+            allowlist = {}
+            for entry in write_allowlist or []:
+                spec = self.resolve(entry.get("symbol") or entry.get("address") or entry)
+                declared = self._normalize_type(entry.get("data_type") or spec.data_type)
+                if _read_only(spec.data_type) or _read_only(declared):
+                    raise PermissionError("Extended S7 types are read-only.")
+                allowlist[spec.key] = {**entry, **spec.to_dict()}
             self.disconnect()
             transport = self._transport_factory()
             try:
@@ -219,11 +364,9 @@ class S7RuntimeService:
             self._slot = int(slot)
             self._tcp_port = int(tcp_port)
             self._connected_at = _utc_now()
+            self._generation = secrets.token_hex(16)
             self._last_error = ""
-            self._write_allowlist = {}
-            for entry in write_allowlist or []:
-                spec = self.resolve(entry.get("symbol") or entry.get("address") or entry)
-                self._write_allowlist[spec.key] = {**entry, **spec.to_dict()}
+            self._write_allowlist = allowlist
             return self.status(include_diagnostics=True)
 
     def disconnect(self) -> Dict[str, Any]:
@@ -231,6 +374,8 @@ class S7RuntimeService:
             for state in self._watches.values():
                 state["stop"].set()
             self._watches.clear()
+            self._write_tokens.clear()
+            self._generation = ""
             if self._transport is not None:
                 try:
                     self._transport.disconnect()
@@ -241,7 +386,17 @@ class S7RuntimeService:
             return self.status()
 
     def status(self, include_diagnostics: bool = False) -> Dict[str, Any]:
-        result = {
+        if not include_diagnostics:
+            return self._session_status()
+        # Hold the same transport lock as reads and watches for this sample.
+        with self._lock:
+            result = self._session_status()
+            if self._transport is not None:
+                result["diagnostics"] = self._transport.diagnostics()
+            return result
+
+    def _session_status(self) -> Dict[str, Any]:
+        return {
             "connected": bool(self._connected),
             "transport": "classic_s7_put_get",
             "address": self._address,
@@ -257,16 +412,15 @@ class S7RuntimeService:
                 "Classic S7 PUT/GET is not encrypted. Use only on an isolated engineering network."
             ),
         }
-        if include_diagnostics and self._transport is not None:
-            result["diagnostics"] = self._transport.diagnostics()
-        return result
 
     @staticmethod
     def _normalize_type(data_type: str) -> str:
         value = str(data_type or "").strip().upper().replace(" ", "")
-        aliases = {"BOOLEAN": "BOOL", "INTEGER": "INT", "DOUBLE": "LREAL"}
+        aliases = {"BOOLEAN": "BOOL", "INTEGER": "INT", "DOUBLE": "LREAL",
+                   "TIME_OF_DAY": "TOD", "DATE_AND_TIME": "DT", "LTIME_OF_DAY": "LTOD",
+                   "DATE_AND_LTIME": "LDT", "WSTRING": "WSTRING[254]"}
         value = aliases.get(value, value)
-        if value.startswith("STRING["):
+        if re.fullmatch(r"W?STRING\[[0-9]+\]", value):
             return value
         if value not in _TYPE_SIZES:
             raise ValueError(f"Unsupported S7 data type: {data_type}")
@@ -275,6 +429,11 @@ class S7RuntimeService:
     @classmethod
     def _size_for_type(cls, data_type: str) -> int:
         normalized = cls._normalize_type(data_type)
+        if normalized.startswith("WSTRING["):
+            maximum = int(normalized[8:-1])
+            if maximum < 1 or maximum > 16382:
+                raise ValueError("WSTRING length must be between 1 and 16382.")
+            return maximum * 2 + 4
         match = re.fullmatch(r"STRING\[(\d+)\]", normalized)
         if match:
             maximum = int(match.group(1))
@@ -294,6 +453,8 @@ class S7RuntimeService:
             bit = int(value.get("bit") or 0)
             dtype = cls._normalize_type(value.get("data_type") or data_type or "BYTE")
             size = int(value.get("size") or cls._size_for_type(dtype))
+            if _read_only(dtype) and (size != cls._size_for_type(dtype) or bit):
+                raise ValueError("Extended S7 types need the declared width and a byte-aligned address.")
             symbol = str(value.get("symbol") or symbol or "")
             if area not in {"I", "Q", "M", "DB"}:
                 raise ValueError(f"Unsupported S7 area: {area}")
@@ -316,6 +477,8 @@ class S7RuntimeService:
             }[kind]
             dtype = cls._normalize_type(data_type or inferred)
             bit = int(db.group(4) or 0)
+            if _read_only(dtype) and bit:
+                raise ValueError("Extended S7 types require byte-aligned addresses.")
             return S7Address(
                 "DB",
                 int(db.group(1)),
@@ -336,6 +499,8 @@ class S7RuntimeService:
                 "L": "LREAL",
             }[kind]
             dtype = cls._normalize_type(data_type or inferred)
+            if _read_only(dtype) and int(direct.group(4) or 0):
+                raise ValueError("Extended S7 types require byte-aligned addresses.")
             return S7Address(
                 direct.group(1),
                 0,
@@ -388,6 +553,10 @@ class S7RuntimeService:
     @staticmethod
     def _decode(spec: S7Address, data: bytes) -> Any:
         dtype = spec.data_type
+        if len(data) != spec.size:
+            raise ValueError("Incomplete S7 read.")
+        if _read_only(dtype):
+            return _decode_extended(dtype, data)
         if dtype == "BOOL":
             return bool(data[0] & (1 << spec.bit))
         formats = {
@@ -414,6 +583,8 @@ class S7RuntimeService:
     @staticmethod
     def _encode(spec: S7Address, value: Any, current: Optional[bytes] = None) -> bytes:
         dtype = spec.data_type
+        if _read_only(dtype):
+            raise PermissionError("Extended S7 types are read-only.")
         if dtype == "BOOL":
             raw = bytearray(current or b"\x00")
             mask = 1 << spec.bit
@@ -511,7 +682,14 @@ class S7RuntimeService:
             for area, db_number, start, end, items in chunks:
                 try:
                     raw = transport.read(area, db_number, start, end - start)
+                except Exception as exc:
+                    self._last_error = str(exc)
                     for spec in items:
+                        by_key[spec.key] = dict(ok=False, **spec.to_dict(), quality="Bad",
+                                                error=str(exc), timestamp=_utc_now())
+                    continue
+                for spec in items:
+                    try:
                         offset = spec.byte - start
                         piece = raw[offset : offset + spec.size]
                         by_key[spec.key] = {
@@ -521,9 +699,8 @@ class S7RuntimeService:
                             "quality": "Good",
                             "timestamp": _utc_now(),
                         }
-                except Exception as exc:
-                    self._last_error = str(exc)
-                    for spec in items:
+                    except Exception as exc:
+                        self._last_error = str(exc)
                         by_key[spec.key] = {
                             "ok": False,
                             **spec.to_dict(),
@@ -626,7 +803,15 @@ class S7RuntimeService:
     def write_preview(
         self, target: Any, value: Any, ttl_seconds: int = 30
     ) -> Dict[str, Any]:
+        with self._lock:
+            return self._preview_locked(target, value, ttl_seconds)
+
+    def _preview_locked(self, target, value, ttl_seconds):
         spec = self.resolve(target)
+        if spec.data_type == "BOOL" and type(value) is not bool:
+            raise TypeError("S7 BOOL requires a boolean.")
+        if _read_only(spec.data_type):
+            raise PermissionError("Extended S7 types are read-only.")
         allowed = self._write_allowlist.get(spec.key)
         if allowed is None:
             raise PermissionError("Target is not in the S7 write allowlist.")
@@ -649,6 +834,8 @@ class S7RuntimeService:
             "value": value,
             "current": current["value"],
             "expires": expires,
+            "rule": digest(allowed),
+            "generation": self._generation,
         }
         return {
             "preview": True,
@@ -665,38 +852,52 @@ class S7RuntimeService:
     ) -> Dict[str, Any]:
         if confirmation != "WRITE_S7_VALUE":
             raise RuntimeError("Set confirmation='WRITE_S7_VALUE' to apply the write.")
-        pending = self._write_tokens.pop(str(token or ""), None)
-        if pending is None:
-            raise RuntimeError("Unknown or already used S7 write token.")
-        if time.time() > pending["expires"]:
-            raise RuntimeError("S7 write token has expired.")
-        spec = self.resolve(pending["spec"])
-        if spec.key not in self._write_allowlist:
-            raise PermissionError("Target is no longer in the S7 write allowlist.")
         with self._lock:
+            pending = self._write_tokens.get(token)
+            if not pending:
+                raise Blocked("Unknown or already used S7 write token.")
+            spec = self.resolve(pending["spec"])
+            allowed = self._write_allowlist.get(spec.key)
+            if (not self._generation or self._generation != pending["generation"]
+                    or not allowed or digest(allowed) != pending["rule"]
+                    or spec.area == "I" or (spec.area == "Q" and not allowed.get("allow_output_write"))):
+                self._write_tokens.pop(token, None)
+                raise Blocked("S7 session or write allowlist changed. Preview again.")
+            if time.time() >= pending["expires"]:
+                self._write_tokens.pop(token, None)
+                raise Blocked("S7 write token has expired.")
             transport = self._require_transport()
-            raw = transport.read(spec.area, spec.db_number, spec.byte, spec.size)
-            actual = self._decode(spec, raw)
-            if actual != pending["current"]:
-                raise RuntimeError(
-                    f"Value changed after preview: expected {pending['current']!r}, got {actual!r}."
-                )
-            encoded = self._encode(spec, pending["value"], current=raw)
-            transport.write(spec.area, spec.db_number, spec.byte, encoded)
-            verify_raw = transport.read(spec.area, spec.db_number, spec.byte, spec.size)
-            verified = self._decode(spec, verify_raw)
-        if verified != pending["value"]:
-            raise RuntimeError(
-                f"S7 write verification failed: expected {pending['value']!r}, got {verified!r}."
-            )
-        return {
-            "written": True,
-            "verified": True,
-            **spec.to_dict(),
-            "previous_value": actual,
-            "value": verified,
-            "timestamp": _utc_now(),
-        }
+            try:
+                raw = transport.read(spec.area, spec.db_number, spec.byte, spec.size)
+                actual = self._decode(spec, raw)
+            except Exception as exc:
+                raise Blocked("S7 pre-write sample unavailable. No write sent.") from exc
+            if canonical(actual) != canonical(pending["current"]):
+                self._write_tokens.pop(token, None)
+                raise Blocked("S7 value changed after preview.")
+            value = pending["value"]
+            encoded = self._encode(spec, value, current=raw)
+            target = dict(address=self._address, rack=self._rack, slot=self._slot, port=self._tcp_port,
+                          generation=self._generation, point=spec.to_dict())
+            params = dict(before=actual, value=value, rule_sha256=pending["rule"],
+                          token_hash=digest(token), expires_at=pending["expires"])
+            with Operation("superplc_s7_write_apply", "write", target, params) as op:
+                self._write_tokens.pop(token)
+                if (time.time() >= pending["expires"] or self._transport is not transport
+                        or self._generation != pending["generation"]):
+                    op.mark("changed", dispatched=False)
+                    raise Blocked("S7 preview no longer valid.")
+                try:
+                    transport.write(spec.area, spec.db_number, spec.byte, encoded)
+                    verified = self._decode(spec, transport.read(spec.area, spec.db_number, spec.byte, spec.size))
+                except Exception as exc:
+                    raise Unverified("S7 write outcome unknown. Do not replay.") from exc
+                if verified != value:
+                    op.mark("changed", readback=verified)
+                    raise Changed("S7 write verification failed. Do not replay.")
+                op.mark("verified", readback=verified)
+                return dict(written=True, verified=True, **spec.to_dict(), previous_value=actual,
+                            value=verified, timestamp=_utc_now(), owner_event=op.event)
 
     def close(self) -> None:
         if self._closed:

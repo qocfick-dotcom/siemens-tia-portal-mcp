@@ -18,9 +18,17 @@ Watch/force table import defaults to `dry_run=true`.
 ## Phase 2 - controlled PLC changes
 
 - Run `superplc_download_preview` before `superplc_download_apply`.
-- Download execution requires `confirmation="DOWNLOAD_TO_PLC"`.
+- Download execution requires `confirmation="DOWNLOAD_TO_PLC"` and a separate G97 owner decision.
 - Run `superplc_upload_preview` before `superplc_upload_apply`.
 - Station upload execution requires `confirmation="UPLOAD_STATION_TO_PROJECT"`.
+
+### Download configuration callbacks
+
+The preview reports candidate choices in `callback_policy`. TIA supplies the actual
+callbacks during execution. The [policy](../src/download_policy.py) checks the phase,
+scope, offered options, and selected value. It stops on an unknown callback, a
+scope conflict, or a failed readback. A successful download result is separate
+from an online software comparison. Review the original event before retrying.
 
 ### Preserving CPU users
 
@@ -39,9 +47,8 @@ callback records alone cannot verify the CPU account database.
 ### Other download and upload controls
 
 Download and upload callbacks fail closed when TIA Portal requests an unknown choice.
-MCP payloads do not accept passwords. `stop_before` and `start_after` default to
-`false`. Each requires its own explicit authorization. A download alone grants
-neither. Verify the final result. If the outcome is unknown, inspect the original
+MCP payloads do not accept passwords. `stop_before` and `start_after` must remain
+`false`. Handle CPU mode changes separately with owner confirmation. Verify the final result. If the outcome is unknown, inspect the original
 event and actual state before taking further action.
 
 ## Public API boundary
@@ -51,15 +58,17 @@ download/upload, and offline SIMATIC ML import/export for watch and force tables
 not expose live watch values, modify actions, force activation, LAD/FBD power flow, or
 breakpoints. These MCP tools do not claim or emulate those runtime-debug capabilities.
 
-Reference: `docs/openness.pdf`, especially the sections for `OnlineProvider`,
+Reference: the Openness manual from your licensed TIA Portal installation, especially the sections for `OnlineProvider`,
 `DownloadProvider`, `StationUploadProvider`, `CompareToOnline`, and watch/force table
 SIMATIC ML import/export.
 
 Live value reading and controlled runtime writes are provided separately. Classic S7
 PUT/GET is the default for I/Q/M and standard DBs; OPC UA remains available for secure
-and symbolic access. See `docs/S7_RUNTIME.md` and `docs/OPCUA_RUNTIME.md`. PLC Web API
-is not enabled.
-# Download callback threading
+and symbolic access. See `docs/S7_RUNTIME.md` and `docs/OPCUA_RUNTIME.md`. The separate
+HTTPS transport in [WEBAPI_RUNTIME.md](WEBAPI_RUNTIME.md) supports diagnostics,
+verified symbolic writes, CPU commands and ticket transfers. Device changes require the separate G97 owner-confirmation service. Without it, protected writes are blocked.
+
+## Download callback threading
 
 `DownloadProvider.Download` and other callback-based TIA Openness operations
 must execute on the MCP's single CLR STA thread. Siemens documents that STA

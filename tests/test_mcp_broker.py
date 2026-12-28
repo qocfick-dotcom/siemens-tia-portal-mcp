@@ -145,6 +145,49 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.session.last_change["state"], "failed")
         self.assertIsNone(self.session.recovery)
 
+    def test_download_receipts_distinguish_route_failure_from_native_exception(self):
+        from src.tia_api import TiaApiFacade
+        from src.tia_online_service import DownloadNotDispatched, DownloadUnverified
+
+        self.call("status")
+        apply = Mock(side_effect=[
+            DownloadNotDispatched("Online status timed out"),
+            DownloadUnverified("The operation is not permitted in online mode.", "DOWNLOAD.PROVIDER_ONLINE"),
+        ])
+        api = TiaApiFacade(NS(download_apply=apply))
+        self.handler.side_effect = lambda name, args: api.api_download_apply(**args)
+        first = self.call("download_apply")
+        self.assertEqual(first["status"], "blocked")
+        self.assertEqual(self.session.last_change["state"], "failed")
+        self.assertEqual(self.session.last_change["dispatch"], "not_dispatched")
+        self.assertIsNone(self.session.recovery)
+        self.call("download_apply")
+        self.assertEqual(self.session.recovery["state"], "unknown")
+        self.assertEqual(self.session.recovery["dispatch"], "dispatched")
+        self.assertEqual(self.session.recovery["error_code"], "DOWNLOAD.PROVIDER_ONLINE")
+        self.session = SharedSession(self.manager, self.services, self.root)
+        self.assertEqual(self.call("download_apply")["error"]["code"], "SESSION.REVIEW_REQUIRED")
+        self.assertEqual(self.call("online_disconnect")["error"]["code"], "SESSION.REVIEW_REQUIRED")
+        self.assertEqual(apply.call_count, 2)
+
+    def test_pending_event_keeps_readonly_preview_and_blocks_apply_after_restart(self):
+        old = dict(event_id="previous", tool="superplc_download_apply", state="unknown")
+        atomic_json(self.session.journal, old)
+        self.session = SharedSession(self.manager, self.services, self.root)
+        self.call("status")
+        for state in ("Offline", "Online"):
+            blockers = ["PRECONDITION.PLC_NOT_OFFLINE"] if state == "Online" else []
+            preview = dict(online_state=state, target="test", can_apply=not blockers, blockers=blockers)
+            self.handler.return_value = dict(ok=True, data=dict(result=preview))
+            actual = self.call("download_preview")["data"]["result"]
+            self.assertEqual((actual["online_state"], actual["target"]), (state, "test"))
+            self.assertIs(actual["can_apply"], False)
+            self.assertEqual(actual["blockers"], blockers + ["SESSION.REVIEW_REQUIRED"])
+            self.assertEqual(actual["recovery_event_id"], old["event_id"])
+            self.assertEqual(self.call("download_apply")["error"]["code"], "SESSION.REVIEW_REQUIRED")
+        self.assertEqual(json.loads(self.session.journal.read_text()), old)
+        self.assertEqual(self.handler.call_count, 3)
+
     def test_lost_response_not_replayed(self):
         with patch("src.mcp_broker.Endpoint") as cls:
             bridge = Bridge()

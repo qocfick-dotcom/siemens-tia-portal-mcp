@@ -19,6 +19,7 @@ from src.tia_engineering_ext import TiaEngineeringExtService
 from src.tia_online_service import TiaOnlineService
 from src.opcua_runtime_service import OpcUaRuntimeService
 from src.s7_runtime_service import S7RuntimeService
+from src.webapi_runtime_service import WebApiRuntimeService
 from src.hmi_transfer_service import HmiTransferService
 
 
@@ -70,6 +71,7 @@ class TiaManager:
         self._engineering_ext = TiaEngineeringExtService(self)
         self._opcua_service = OpcUaRuntimeService(os.getcwd())
         self._s7_service = S7RuntimeService()
+        self._webapi_service = WebApiRuntimeService()
         self._hmi_transfer_service = HmiTransferService(
             self._hmi_transfer_context,
             self.hmi_compile,
@@ -93,8 +95,11 @@ class TiaManager:
             ),
             {},
         )
+        from src.device_guard import digest
         return {
             **selected,
+            "binding": digest([getattr(self, "_current_connect_pid", None), id(self.project), id(self.hmi_software),
+                               getattr(self, "_device_project_revision", None)]),
             "device_name": selected.get("device_name") or connected_name,
             "software_name": selected.get("software_name")
             or str(getattr(self.hmi_software, "Name", "") or ""),
@@ -440,6 +445,9 @@ class TiaManager:
     def opcua_subscribe(self, **kwargs):
         return self._opcua_service.subscribe(**kwargs)
 
+    def opcua_subscribe_alarms(self, **kwargs):
+        return self._opcua_service.subscribe_alarms(**kwargs)
+
     def opcua_poll(self, **kwargs):
         return self._opcua_service.poll(**kwargs)
 
@@ -538,6 +546,7 @@ class TiaManager:
         return self._s7_service.write_apply(**kwargs)
 
     def close_runtime(self):
+        self._webapi_service.close()
         self._opcua_service.close()
         self._s7_service.close()
         self._hmi_transfer_service.close()

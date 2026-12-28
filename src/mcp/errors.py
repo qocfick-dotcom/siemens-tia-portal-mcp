@@ -77,8 +77,9 @@ _MUTATING_MARKERS = (
 
 
 def is_mutating_tool(tool_name: str) -> bool:
+    from src.mcp.webapi import WEB_CHANGES
     lowered = str(tool_name or "").lower()
-    return any(marker in lowered for marker in _MUTATING_MARKERS)
+    return lowered in WEB_CHANGES or any(marker in lowered for marker in _MUTATING_MARKERS)
 
 
 def _descriptor(

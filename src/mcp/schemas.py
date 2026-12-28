@@ -5,6 +5,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from .errors import ErrorDescriptor, classify_error
+from .webapi import WEB_SPECS
 
 
 @dataclass(frozen=True)
@@ -455,7 +456,7 @@ HMI_TRANSFER_PREVIEW_TOOL = ToolSpec(
 
 HMI_TRANSFER_APPLY_TOOL = ToolSpec(
     name="superplc_hmi_transfer_apply",
-    description="Start the exact previewed KTP900 software transfer through the configured pinned V18 helper.",
+    description="Start the exact previewed KTP900 software transfer through the configured pinned V18 helper after G97 owner confirmation.",
     input_schema={
         "type": "object",
         "properties": {
@@ -486,7 +487,7 @@ HMI_TRANSFER_STATUS_TOOL = ToolSpec(
 
 HMI_TRANSFER_CANCEL_TOOL = ToolSpec(
     name="superplc_hmi_transfer_cancel",
-    description="Cancel a running KTP900 transfer helper process.",
+    description="Cancel a running KTP900 transfer helper process after a separate G97 owner check.",
     input_schema={
         "type": "object",
         "properties": {
@@ -1824,13 +1825,13 @@ WATCH_TABLE_IMPORT_TOOL = ToolSpec(
 )
 DOWNLOAD_PREVIEW_TOOL = ToolSpec(
     name="superplc_download_preview",
-    description="Preview the PLC target and user management policy. TIA provides the actual choices only during download.",
+    description="Preview the PLC target, online_state, can_apply, blockers and scoped callback policy. TIA provides actual callbacks only during download.",
     input_schema={"type": "object", "properties": ONLINE_SELECTION_PROPERTIES, "additionalProperties": False},
     danger_level="low", requires_connection=True, category="online",
 )
 DOWNLOAD_APPLY_TOOL = ToolSpec(
     name="superplc_download_apply",
-    description="Download hardware/software through Openness. Requires exact confirmation. For UserManagementDownload, select and verify KeepOnlineUserManagementData or abort.",
+    description="Download through Openness after Offline preview with can_apply=true and no blockers. Requires G97 owner confirmation. Stop/start require separate operations. Verify KeepOnlineUserManagementData when requested. Software-only ConsistentBlocksDownload and software AlarmTextLibrariesDownload require verified ConsistentDownload. No implicit full download, reset, expansion or protection change. Inspect the original event on callback failure.",
     input_schema={
         "type": "object",
         "properties": {
@@ -1839,8 +1840,8 @@ DOWNLOAD_APPLY_TOOL = ToolSpec(
                 "type": "string",
                 "enum": ["hardware", "software", "software_changes", "hardware_and_software", "hardware_and_software_changes"],
             },
-            "stop_before": {"type": "boolean", "default": False, "description": "Only with explicit stop authorization."},
-            "start_after": {"type": "boolean", "default": False, "description": "Only with explicit start authorization."},
+            "stop_before": {"type": "boolean", "default": False, "description": "Must be false. Request STOP separately."},
+            "start_after": {"type": "boolean", "default": False, "description": "Must be false. Request RUN separately."},
             "confirmation": {"type": "string", "description": "Must equal DOWNLOAD_TO_PLC."},
         },
         "required": ["download_scope", "confirmation"],
@@ -2030,6 +2031,19 @@ OPCUA_SUBSCRIBE_TOOL = ToolSpec(
     },
     danger_level="low", requires_connection=False, category="opcua",
 )
+OPCUA_ALARMS_TOOL = ToolSpec(
+    name="superplc_opcua_subscribe_alarms",
+    description="Subscribe to future OPC UA alarms and events. Use opcua_poll and opcua_unsubscribe. No acknowledgement or condition refresh.",
+    input_schema={
+        "type": "object", "additionalProperties": False, "required": [],
+        "properties": {
+            "source_node_id": {"type": "string", "minLength": 1, "default": "i=2253"},
+            "publishing_interval_ms": {"type": "number", "minimum": 50, "maximum": 60000, "default": 500},
+            "queue_size": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 100},
+            "max_events": {"type": "integer", "minimum": 100, "maximum": 100000, "default": 10000},
+        },
+    }, category="opcua",
+)
 OPCUA_POLL_TOOL = ToolSpec(
     name="superplc_opcua_poll",
     description="Read buffered subscription events after a sequence number without blocking.",
@@ -2073,7 +2087,7 @@ OPCUA_WRITE_PREVIEW_TOOL = ToolSpec(
 )
 OPCUA_WRITE_APPLY_TOOL = ToolSpec(
     name="superplc_opcua_write_apply",
-    description="Execute one previously previewed OPC UA write. Token is single-use and never replayed after reconnect.",
+    description="Execute one previously previewed OPC UA write after G97 owner confirmation. Token is single-use and never replayed after reconnect.",
     input_schema={
         "type": "object",
         "properties": {
@@ -2161,7 +2175,7 @@ S7_CONNECT_TOOL = ToolSpec(
 )
 S7_STATUS_TOOL = ToolSpec(
     name="superplc_s7_status",
-    description="Return S7 connection, catalog, watch, write allowlist, and optional CPU diagnostic status.",
+    description="Check S7 connection. Set include_diagnostics=true for live CPU operating_mode, quality, source, time and identity. Unknown is not RUN.",
     input_schema={
         "type": "object",
         "properties": {"include_diagnostics": {"type": "boolean", "default": False}},
@@ -2320,7 +2334,7 @@ S7_WRITE_PREVIEW_TOOL = ToolSpec(
 )
 S7_WRITE_APPLY_TOOL = ToolSpec(
     name="superplc_s7_write_apply",
-    description="Apply and read-back verify one previewed S7 write. Token is single-use.",
+    description="Apply and read-back verify one previewed S7 write after G97 owner confirmation. Token is single-use.",
     input_schema={
         "type": "object",
         "properties": {
@@ -2657,6 +2671,7 @@ HMI_DEVELOPMENT_TOOLS = [
 ]
 
 DEFAULT_TOOL_SPECS: List[ToolSpec] = [
+    *(ToolSpec(name=name, **spec) for name, spec in WEB_SPECS.items()),
     *LAD_TOOL_SPECS,
     *HMI_DEVELOPMENT_TOOLS,
     STATUS_TOOL,
@@ -2750,6 +2765,7 @@ DEFAULT_TOOL_SPECS: List[ToolSpec] = [
     OPCUA_READ_TOOL,
     OPCUA_READ_MANY_TOOL,
     OPCUA_SUBSCRIBE_TOOL,
+    OPCUA_ALARMS_TOOL,
     OPCUA_POLL_TOOL,
     OPCUA_UNSUBSCRIBE_TOOL,
     OPCUA_WRITE_PREVIEW_TOOL,

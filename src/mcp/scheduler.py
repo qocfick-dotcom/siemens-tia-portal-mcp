@@ -10,11 +10,13 @@ import time
 from src.mcp.errors import classify_error
 from src.mcp.jobs import Jobs
 from src.mcp_session_guard import CLIENT, failure
+from src.mcp.webapi import WEB_READS
 
 # Protocol reads never access Openness. All transport changes remain exclusive.
 RUNTIME = {
     "superplc_" + p + "_" + op: p for p in ("s7", "opcua") for op in ("read", "read_many", "status", "poll")
 }
+RUNTIME.update(dict.fromkeys(WEB_READS, "webapi"))
 ENGINEERING = frozenset(
     "superplc_" + op
     for op in (
@@ -64,7 +66,7 @@ class Scheduler:
     def __init__(self, sta, invoke, generation=lambda: None):
         self.workers = {
             "tia": sta,
-            **{lane: ThreadPoolExecutor(1, "plc-" + lane) for lane in ("s7", "opcua", "local")},
+            **{lane: ThreadPoolExecutor(1, "plc-" + lane) for lane in ("s7", "opcua", "webapi", "local")},
         }
         self.invoke, self.generation = invoke, generation
         self.lock = RLock()
@@ -104,7 +106,7 @@ class Scheduler:
         lane = RUNTIME.get(tool, LOCAL.get(tool, "tia"))
         if tool == "superplc_snapshot":
             lane = args.get("protocol")
-            if lane not in ("s7", "opcua"):
+            if lane not in ("s7", "opcua", "webapi"):
                 raise ValueError("Invalid protocol")
         with self.lock:
             ready = self._compatible(lane, tool)
@@ -189,5 +191,5 @@ class Scheduler:
                 w.promise.set_exception(exception)
 
     def close(self):
-        for lane in ("s7", "opcua", "local"):
+        for lane in ("s7", "opcua", "webapi", "local"):
             self.workers[lane].shutdown()

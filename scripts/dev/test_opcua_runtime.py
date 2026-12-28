@@ -1,18 +1,22 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from asyncua import Server, ua
 
+from src.device_guard import Blocked
 from src.opcua_runtime_service import OpcUaRuntimeService
 
 
 class _LocalOpcUaServer:
-    def __init__(self, port: int = 48661) -> None:
-        self.endpoint = f"opc.tcp://127.0.0.1:{port}/superplc/test/"
+    def __init__(self) -> None:
+        self.endpoint = "opc.tcp://127.0.0.1:0/superplc/test/"
         self.loop = asyncio.new_event_loop()
         self.ready = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -39,6 +43,7 @@ class _LocalOpcUaServer:
         )
         await self.variable.set_writable()
         await self.server.start()
+        self.endpoint = f"opc.tcp://127.0.0.1:{self.server.bserver.port}/superplc/test/"
 
     def start(self) -> None:
         self.thread.start()
@@ -55,6 +60,8 @@ class _LocalOpcUaServer:
             asyncio.run_coroutine_threadsafe(self.server.stop(), self.loop).result(5)
         self.loop.call_soon_threadsafe(self.loop.stop)
         self.thread.join(5)
+        if not self.thread.is_alive():
+            self.loop.close()
 
 
 class OpcUaRuntimeIntegrationTests(unittest.TestCase):
@@ -69,12 +76,16 @@ class OpcUaRuntimeIntegrationTests(unittest.TestCase):
         cls.server.close()
 
     def setUp(self) -> None:
-        self.service = OpcUaRuntimeService()
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        with patch.dict(os.environ, {"LOCALAPPDATA": temp.name}):
+            self.service = OpcUaRuntimeService()
 
     def tearDown(self) -> None:
         self.service.close()
 
-    def test_end_to_end_read_subscribe_and_controlled_write(self):
+    @patch("src.device_guard._backend")
+    def test_end_to_end_read_subscribe_and_controlled_write(self, backend):
         endpoints = self.service.endpoints(self.server.endpoint)
         self.assertGreaterEqual(len(endpoints["endpoints"]), 1)
 
@@ -105,17 +116,31 @@ class OpcUaRuntimeIntegrationTests(unittest.TestCase):
         events = self.service.poll(subscription["subscription_id"])["events"]
         self.assertTrue(any(event.get("value") == 2 for event in events))
 
+        owner = backend.return_value
+        denied = self.service.write_preview(node_id=self.node_id, value=3)
+        owner.require_owner.side_effect = PermissionError("owner denied")
+        with self.assertRaisesRegex(Blocked, "owner denied"):
+            self.service.write_apply(write_token=denied["write_token"], confirmation="WRITE_OPCUA_VALUE")
+        owner.finish.assert_not_called()
+        self.assertEqual(self.service.read(self.node_id)["value"], 2)
+
+        owner.require_owner.side_effect = None
+        owner.require_owner.return_value = "local-opcua"
         preview = self.service.write_preview(node_id=self.node_id, value=3)
         result = self.service.write_apply(
             write_token=preview["write_token"],
             confirmation="WRITE_OPCUA_VALUE",
         )
         self.assertEqual(result["result"]["value"], 3)
-        with self.assertRaises(PermissionError):
+        self.assertEqual(result["owner_event"], "local-opcua")
+        with self.assertRaises(Blocked):
             self.service.write_apply(
                 write_token=preview["write_token"],
                 confirmation="WRITE_OPCUA_VALUE",
             )
+        self.assertEqual(owner.require_owner.call_count, 2)
+        owner.finish.assert_called_once_with("local-opcua", "verified",
+                                            {"tool": "superplc_opcua_write_apply", "readback": 3})
 
         self.service.unsubscribe(subscription["subscription_id"])
         self.assertFalse(self.service.disconnect()["connected"])

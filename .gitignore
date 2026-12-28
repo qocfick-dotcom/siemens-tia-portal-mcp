@@ -11,3 +11,10 @@ hmi_text_list_cache/
 # Siemens-licensed material: copy from your own TIA Portal installation, never commit
 schema/PublicAPI/
 docs/openness.pdf
+*.rollback
+backups/
+.venv/
+.env
+.fieldlink/
+fieldlink-g97/
+*.sqlite*

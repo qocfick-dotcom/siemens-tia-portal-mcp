@@ -8,7 +8,8 @@ from src.mcp.scheduler import ASYNC_READ, ENGINEERING
 from src.mcp.schemas import base_response
 from src.mcp_session_guard import CLIENT, failure, is_disposed
 
-QUERY_NAMES = {"superplc_" + k for k in ("session", "resolve", "inspect", "batch", "snapshot")}
+LIVE_TABLES = {"superplc_watch_table_live", "superplc_db_snapshot_compare"}
+QUERY_NAMES = {"superplc_" + k for k in ("session", "resolve", "inspect", "batch", "snapshot")} | LIVE_TABLES
 BATCH = ENGINEERING - {"superplc_session", "superplc_status", "superplc_batch"}
 KINDS = ("block", "tag_table", "type", "tag", "device", "screen", "hmi_tag")
 TEXT = {"type": "string", "minLength": 1}
@@ -40,7 +41,7 @@ def spec(name, description, properties, *required):
         inputSchema=obj(properties, required),
         metadata=dict(
             danger_level="low",
-            requires_connection=name in ("resolve", "inspect", "batch", "snapshot"),
+            requires_connection=name in ("resolve", "inspect", "batch", "snapshot") or "superplc_" + name in LIVE_TABLES,
             category="query",
         ),
         annotations={"readOnlyHint": True},
@@ -83,10 +84,24 @@ PUBLIC_SPECS = [
     ),
     spec(
         "snapshot",
-        "Read many live values on an already verified S7 or OPC UA connection. Check quality and timestamp of each value.",
-        dict(protocol=enum(("s7", "opcua")), targets=array(TEXT, 200)),
+        "Read live values on an already verified S7, OPC UA or Web API connection. Bad or missing samples fail the snapshot.",
+        dict(protocol=enum(("s7", "opcua", "webapi")), targets=array(TEXT, 200)),
         "protocol",
         "targets",
+    ),
+    spec(
+        "watch_table_live",
+        "Read a page of a bound TIA watch table via verified Web API symbols or classic S7 addresses. Never processes force tables or modify values.",
+        dict(table_name=TEXT, protocol=enum(("webapi", "s7")),
+             offset=dict(type="integer", minimum=0, maximum=1000000), limit=dict(type="integer", minimum=1, maximum=200)),
+        "table_name", "protocol",
+    ),
+    spec(
+        "db_snapshot_compare",
+        "Compare the existing TIA DB snapshot against a verified Web API session. Check both target identities. No new snapshot or restore.",
+        dict(block_name=TEXT, members=array(TEXT, 200),
+             offset=dict(type="integer", minimum=0, maximum=1000000), limit=dict(type="integer", minimum=1, maximum=200)),
+        "block_name",
     ),
     spec(
         "submit",
@@ -110,7 +125,19 @@ SCHEMAS = {s["name"]: s["inputSchema"] for s in PUBLIC_SPECS}
 
 
 def validate(value, schema):
+    if "anyOf" in schema:
+        for variant in schema["anyOf"]:
+            try:
+                validate(value, variant)
+                return
+            except ValueError:
+                continue
+        raise ValueError("Argument does not match any supported value type")
     kind = schema["type"]
+    if kind == "number":
+        if type(value) not in (int, float):
+            raise ValueError("Expected a number")
+        return
     if type(value) != {"string": str, "boolean": bool, "integer": int, "object": dict, "array": list}[kind]:
         raise ValueError("Invalid argument type, expected " + kind)
     if "enum" in schema and value not in schema["enum"]:
@@ -127,7 +154,7 @@ def validate(value, schema):
             validate(item, schema["items"])
     elif kind == "integer" and not schema.get("minimum", 0) <= value <= schema.get("maximum", 2**63 - 1):
         raise ValueError("Number out of range")
-    elif kind == "string" and not schema.get("minLength", 0) <= len(value.strip()) <= 512:
+    elif kind == "string" and not schema.get("minLength", 0) <= len(value.strip()) <= schema.get("maxLength", 512):
         raise ValueError("Invalid string length")
 
 
@@ -250,7 +277,7 @@ def _inspect(session, args):
 
 def snapshot(session, protocol, targets):
     # Re-enter the guard with the original client binding and original read contract.
-    payload = {"targets" if protocol == "s7" else "node_ids": targets}
+    payload = {"node_ids" if protocol == "opcua" else "targets": targets}
     reply = session.call("superplc_" + protocol + "_read_many", payload)
     if not reply.get("ok"):
         return reply
@@ -297,7 +324,26 @@ def handle_query(session, name, args):
         if not session.target or CLIENT.get() not in session.bound["tia"]:
             return failure("SESSION.TARGET_CHANGED", "Verify superplc_session for this client first.")
         generation = session.generation()
-        if name == "superplc_resolve":
+        if name in LIVE_TABLES:
+            # Composite reads run exclusively on the STA. Both sessions must
+            # already belong to this client before any engineering data is read.
+            from src.mcp.live_tables import watch_table_live, db_snapshot_compare
+            protocol = args.get("protocol", "webapi")
+            if CLIENT.get() not in session.bound[protocol] or protocol not in session.runtime_active:
+                return failure("SESSION.TARGET_CHANGED", f"Verify superplc_{protocol}_status before reading this target.")
+            status = session.call(f"superplc_{protocol}_status", {})
+            if not status.get("ok"):
+                return status
+            connection = status["data"]["result"]
+            if connection.get("connected") is not True:
+                return failure("PRECONDITION.NOT_CONNECTED", f"Inactive {protocol} session.")
+            fun = watch_table_live if name == "superplc_watch_table_live" else db_snapshot_compare
+            result = fun(session, **args)
+            result.setdefault("data", {})["live_target"] = {
+                key: connection[key] for key in ("host", "port", "address", "rack", "slot", "tcp_port", "certificate_sha256")
+                if key in connection
+            }
+        elif name == "superplc_resolve":
             result = base_response(True, "resolve", data=_resolve(session.manager._project_service, args))
         elif name == "superplc_inspect":
             result = _inspect(session, args)

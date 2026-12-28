@@ -1,12 +1,30 @@
 from __future__ import annotations
 
 import os
+import secrets
+from src.device_guard import Blocked, Operation, Unverified, digest
 from typing import Any, Dict, Iterable, List, Optional
 
 from src.mcp.observability import current_event_id, get_event_recorder
 
 
-_KEEP_ONLINE_USERS = "KeepOnlineUserManagementData"
+from src import download_policy
+
+
+class DownloadNotDispatched(RuntimeError):
+    """Raised only before calling DownloadProvider.Download."""
+
+    def __init__(self, message, code="DOWNLOAD.PREFLIGHT_FAILED"):
+        super().__init__(message)
+        self.code = code
+
+
+class DownloadUnverified(RuntimeError):
+    """The native call started, so the original event must be reviewed."""
+
+    def __init__(self, message, code):
+        super().__init__(message)
+        self.code = code
 
 
 class TiaOnlineService:
@@ -19,6 +37,7 @@ class TiaOnlineService:
 
     def __init__(self, manager: Any) -> None:
         self.manager = manager
+        self._generation = secrets.token_hex(16)
 
     def _require_project(self) -> None:
         if self.manager.project is None or self.manager.plc_software is None:
@@ -313,21 +332,40 @@ class TiaOnlineService:
         preview["dry_run"] = False
         return preview
 
-    def download_preview(self, **selection) -> Dict[str, Any]:
+    def _download_plan(self, selection):
+        # Resolve the same route and read the actual OnlineProvider on each
+        # call. A prior preview or the project version cannot prove Offline.
         provider = self._download_provider()
         target = self._select_configuration(provider.Configuration, apply=False, **selection)
-        return {
+        state = self.status().get("online_state")
+        blockers = [] if state == "Offline" else ["PRECONDITION.PLC_NOT_OFFLINE"]
+        return provider, target, {
             "plc_name": self.manager.plc_display_name,
             "project_name": str(self.manager.project.Name),
-            "online_state": self.status()["online_state"],
+            "online_state": state,
+            "can_apply": not blockers,
+            "blockers": blockers,
             "target": str(getattr(target, "Name", target)),
+        }
+
+    def download_preview(self, **selection) -> Dict[str, Any]:
+        provider, _, plan = self._download_plan(selection)
+        return {
+            **plan,
             "configuration": self._configuration_snapshot(provider.Configuration),
             # TIA supplies the actual choices only inside the download callback.
-            "user_management_policy": {"when_requested": _KEEP_ONLINE_USERS, "on_failure": "abort"},
+            "callback_policy": {
+                "when_requested": {k: policy[1] for k, policy in download_policy.CALLBACKS.items()
+                                   if policy[1] is not None},
+                "scope_limits": {k: sorted(v) for k, v in download_policy.LIMITS.items()},
+                "on_unknown_or_unverified": "abort; check the original event before any retry",
+                "implicit_stop_or_start": False,
+            },
+            "user_management_policy": {"when_requested": download_policy.KEEP_USERS, "on_failure": "abort"},
         }
 
     @staticmethod
-    def _set_enum_property(obj, property_name: str, candidates: List[str]) -> bool:
+    def _set_upload_property(obj, property_name: str, candidates: List[str]) -> bool:
         import System
 
         prop = obj.GetType().GetProperty(property_name)
@@ -335,9 +373,7 @@ class TiaOnlineService:
             return False
         enum_type = prop.PropertyType
         available = set(System.Enum.GetNames(enum_type))
-        # Try each candidate; some enum members exist but are invalid for the
-        # current download context (e.g. OverwriteSystemData.NoAction when HW
-        # system data must be overwritten).
+        # Only StationUpload uses these alternatives. PLC download never tries a second choice.
         for candidate in candidates:
             if candidate not in available:
                 continue
@@ -368,179 +404,114 @@ class TiaOnlineService:
         **selection,
     ) -> Dict[str, Any]:
         if confirmation != "DOWNLOAD_TO_PLC":
-            raise RuntimeError("Set confirmation='DOWNLOAD_TO_PLC' to execute.")
+            raise DownloadNotDispatched("Set confirmation='DOWNLOAD_TO_PLC' to execute.")
         if type(stop_before) is not bool or type(start_after) is not bool:
-            raise ValueError("Expected explicit boolean stop/start options")
-        from Siemens.Engineering.Download import (
-            DownloadConfigurationDelegate,
-            DownloadOptions,
-        )
+            raise DownloadNotDispatched("Expected explicit boolean stop/start options")
+        if stop_before or start_after:
+            raise DownloadNotDispatched(
+                "Combined download and stop/start is disabled. Authorize each operation separately.")
+        try:
+            from Siemens.Engineering.Download import DownloadConfigurationDelegate, DownloadOptions
 
-        provider = self._download_provider()
-        target = self._select_configuration(provider.Configuration, apply=False, **selection)
-        scope = str(download_scope).lower()
-        options = {
-            "hardware": DownloadOptions.Hardware,
-            "software": DownloadOptions.Software,
-            "software_changes": DownloadOptions.SoftwareOnlyChanges,
-            "hardware_and_software": DownloadOptions.Hardware | DownloadOptions.Software,
-            "hardware_and_software_changes": DownloadOptions.Hardware | DownloadOptions.SoftwareOnlyChanges,
-        }.get(scope)
-        if options is None:
-            raise ValueError("Unsupported download_scope.")
+            scope = str(download_scope).lower()
+            options = download_policy.options_for(DownloadOptions, scope)
+            provider, target, plan = self._download_plan(selection)
+        except Exception as exc:
+            raise DownloadNotDispatched(str(exc)) from exc
+        if plan.get("online_state") != "Offline":
+            raise DownloadNotDispatched(
+                f"Download requires Offline. Current state: {plan.get('online_state') or 'unknown'}.",
+                "PRECONDITION.PLC_NOT_OFFLINE",
+            )
+        if plan.get("can_apply") is not True or plan.get("blockers") != []:
+            raise DownloadNotDispatched(f"Download preflight is incomplete or blocked: {plan.get('blockers')}")
         callback_log: List[Dict[str, Any]] = []
         policy_error = None
 
-        def pre_callback(configuration):
+        def callback(phase, configuration):
             nonlocal policy_error
-            import System
-
             if policy_error:
                 raise RuntimeError(policy_error)
-            name = configuration.GetType().Name
-            handled = False
-            chosen = None
-            available = []
-            prop = None
-            reason = None
+            entry = dict(phase=phase, type="unknown", scope=scope, handled=False, chosen=None, available=[])
+            callback_log.append(entry)
             try:
-                prop = configuration.GetType().GetProperty("CurrentSelection")
-                if prop is not None:
-                    available = list(System.Enum.GetNames(prop.PropertyType))
-            except Exception:
-                available = []
-            self._record_download_event(
-                "pre_callback",
-                "download pre-callback",
-                {"type": name, "available": available, "scope": scope},
-            )
-            # Keep the entire online user database. Keeping passwords alone can
-            # still add/remove users and change permissions. Never try a fallback.
-            user_management = "UserManagement" in name or any("UserManagement" in v for v in available)
-            if user_management:
-                if name != "UserManagementDownload":
-                    reason = "unrecognized user management callback"
-                elif prop is None or _KEEP_ONLINE_USERS not in available:
-                    reason = "required selection unavailable"
-                else:
-                    try:
-                        selection_value = System.Enum.Parse(prop.PropertyType, _KEEP_ONLINE_USERS)
-                        prop.SetValue(configuration, selection_value, None)
-                        # KeepOnlineUserManagementData has enum value zero in V20.
-                        if prop.GetValue(configuration, None) == selection_value:
-                            chosen = _KEEP_ONLINE_USERS
-                            handled = True
-                        else:
-                            reason = "selection readback mismatch"
-                    except Exception as exc:
-                        reason = f"selection or readback failed ({type(exc).__name__})"
-            elif name == "StopModules":
-                handled = self._set_enum_property(
-                    configuration,
-                    "CurrentSelection",
-                    ["StopAll"] if stop_before else ["NoAction"],
-                )
-                chosen = "StopAll" if stop_before else "NoAction"
-            elif name == "OverwriteSystemData":
-                # Only Overwrite|NoAction; NoAction is invalid when HW system data must change.
-                handled = self._set_enum_property(
-                    configuration,
-                    "CurrentSelection",
-                    ["Overwrite", "NoAction"],
-                )
-                chosen = "Overwrite"
-            elif name in {"OverwriteHmiData", "OverwriteTargetLanguages"}:
-                handled = self._set_enum_property(
-                    configuration,
-                    "CurrentSelection",
-                    ["Overwrite", "NoAction"],
-                )
-                chosen = "Overwrite"
-            elif name in {"CheckBeforeDownload", "CheckForCompatibleHardware"} and hasattr(configuration, "Checked"):
-                configuration.Checked = True
-                handled = True
-                chosen = "Checked=True"
-            else:
-                reason = "unsupported download prompt"
-            if not handled:
-                policy_error = f"Unhandled download configuration: {name} available={available}"
-            entry = {"type": name, "handled": handled, "chosen": chosen, "available": available}
-            if reason and user_management:
-                policy_error = (
-                    f"Download blocked: {name} requires {_KEEP_ONLINE_USERS}, {reason}. "
-                    f"No alternative is allowed. available={available}"
-                )
+                download_policy.select(configuration, phase, scope, entry, self._record_download_event)
+            except download_policy.Refusal as exc:
+                policy_error = str(exc)
+            except Exception as exc:
+                # Do not copy .NET exception bodies, credential prompts or values to chat.
+                policy_error = (f"{entry['type']} requires {entry.get('required', 'a verified choice')}, "
+                                f"selection or readback failed ({type(exc).__name__})")
+            if policy_error:
+                policy_error = f"Download blocked ({phase}, {scope}): {policy_error}"
                 entry["policy_error"] = policy_error
-            callback_log.append({"phase": "pre", **entry})
             self._record_download_event(
-                "pre_callback_done",
-                "download pre-callback handled" if handled else "download pre-callback blocked",
-                entry,
-            )
+                "pre_callback_done" if phase == "pre" else "post_callback",
+                f"download {phase}-callback " + ("blocked" if policy_error else "handled"), entry)
             if policy_error:
                 raise RuntimeError(policy_error)
 
-        def post_callback(configuration):
-            nonlocal policy_error
-            if policy_error:
-                raise RuntimeError(policy_error)
-            name = configuration.GetType().Name
-            handled = False
-            if name == "StartModules":
-                handled = self._set_enum_property(
-                    configuration,
-                    "CurrentSelection",
-                    ["StartModule" if start_after else "NoAction"],
-                )
-            self._record_download_event(
-                "post_callback",
-                "download post-callback",
-                {"type": name, "handled": handled},
-            )
-            callback_log.append({"phase": "post", "type": name, "handled": handled})
-            if not handled:
-                policy_error = f"Unhandled post-download configuration: {name}"
-                raise RuntimeError(policy_error)
-
-        self._record_download_event(
-            "before",
-            "calling DownloadProvider.Download",
-            {"scope": scope, "target": str(getattr(target, "Name", target))},
-        )
         try:
-            result = provider.Download(
-                target,
-                DownloadConfigurationDelegate(pre_callback),
-                DownloadConfigurationDelegate(post_callback),
-                options,
-            )
-            if policy_error:
-                raise RuntimeError(policy_error)
+            pre = DownloadConfigurationDelegate(lambda config: callback("pre", config))
+            post = DownloadConfigurationDelegate(lambda config: callback("post", config))
         except Exception as exc:
-            self._record_download_event(
-                "exception",
-                "DownloadProvider.Download raised",
-                {"scope": scope, "error": str(exc), "callbacks": callback_log},
-            )
-            # Openness can replace the callback error with "Error when executing delegate".
-            if policy_error and str(exc) != policy_error:
-                raise RuntimeError(policy_error) from exc
-            raise
-        self._record_download_event(
-            "finished",
-            "DownloadProvider.Download finished",
-            {
-                "scope": scope,
-                "result_state": str(getattr(result, "State", "")),
-                "callbacks": callback_log,
-            },
-        )
-        return {
-            "plc_name": self.manager.plc_display_name,
-            "scope": scope,
-            "result_state": str(result.State),
-            "callbacks": callback_log,
-        }
+            raise DownloadNotDispatched(str(exc)) from exc
+        descriptor = dict(project=plan.get("project_name"), plc=plan.get("plc_name"),
+                          route=plan.get("target"), selection=selection, generation=self._generation,
+                          revision=getattr(self.manager, "_device_project_revision", None),
+                          binding=digest([id(self.manager.project), id(getattr(self.manager, "plc_software", None)),
+                                          getattr(self.manager, "_current_connect_pid", None),
+                                          str(getattr(self.manager.project, "Path", ""))]))
+        try:
+            with Operation("superplc_download_apply", "download", descriptor,
+                           dict(scope=scope, before=plan["online_state"])) as op:
+                self._record_download_event(
+                    "before",
+                    "calling DownloadProvider.Download",
+                    {"scope": scope, "target": str(getattr(target, "Name", target))},
+                )
+                try:
+                    result = provider.Download(target, pre, post, options)
+                    if policy_error:
+                        raise RuntimeError(policy_error)
+                except Exception as exc:
+                    self._record_download_event(
+                        "exception",
+                        "DownloadProvider.Download raised",
+                        {"scope": scope, "error": str(exc), "callbacks": callback_log},
+                    )
+                    # Openness can replace the callback error with "Error when executing delegate".
+                    if policy_error:
+                        raise DownloadUnverified(policy_error, "DOWNLOAD.CALLBACK_BLOCKED") from exc
+                    # Even an explicit native rejection after the call is not proof
+                    # of non-dispatch. Preserve the message and keep the event held.
+                    code = ("DOWNLOAD.PROVIDER_ONLINE" if "not permitted in online mode" in str(exc).lower()
+                            else "DOWNLOAD.UNVERIFIED")
+                    raise DownloadUnverified(str(exc), code) from exc
+                self._record_download_event(
+                    "finished",
+                    "DownloadProvider.Download finished",
+                    {
+                        "scope": scope,
+                        "result_state": str(getattr(result, "State", "")),
+                        "callbacks": callback_log,
+                    },
+                )
+                op.mark("accepted_unverified" if str(result.State).lower() in
+                        ("success", "warning", "successwithwarnings") else "unknown",
+                        provider_state=str(result.State))
+                return {
+                    "owner_event": op.event,
+                    "plc_name": self.manager.plc_display_name,
+                    "scope": scope,
+                    "result_state": str(result.State),
+                    "callbacks": callback_log,
+                }
+
+        except Blocked as exc:
+            raise DownloadNotDispatched(str(exc), "G97.OWNER_CONFIRMATION") from exc
+        except Unverified as exc:
+            raise DownloadUnverified(str(exc), "G97.UNVERIFIED") from exc
 
     def upload_preview(
         self, *, pc_interface_name: str, address: str, mode_name: str = "PN/IE", pc_interface_number: int = 1
@@ -581,7 +552,7 @@ class TiaOnlineService:
 
         def upload_callback(configuration):
             name = configuration.GetType().Name
-            handled = self._set_enum_property(
+            handled = self._set_upload_property(
                 configuration, "CurrentSelection", ["Upload", "AcceptAll", "Continue", "NoAction"]
             )
             callback_log.append({"type": name, "handled": handled})

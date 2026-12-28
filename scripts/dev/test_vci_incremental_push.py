@@ -90,7 +90,8 @@ class _MappedObject:
 class _V20Workspace:
     Name = "WorkSpace_AIPLC"
 
-    def __init__(self, mapped_objects):
+    def __init__(self, root, mapped_objects):
+        self.RootPath = str(root)
         self.MappedObjects = mapped_objects
 
 
@@ -115,7 +116,7 @@ class _TestVciService(TiaVciService):
     def _get_individual_status_service(self, mapping):
         return True, _StatusService(mapping), ""
 
-    def _sync_workspace_mapping(self, mapping, local_path, direction, force=False):
+    def _sync_workspace_mapping(self, mapping, local_path, direction, force=False, *, current_check=None):
         self.synced.append(mapping.RelativeWorkspacePath)
         return True, {"before_status": mapping.compare_state}, "fake_sync"
 
@@ -191,7 +192,7 @@ class VciIncrementalPullTests(unittest.TestCase):
             _MappedObject("Unknown", r"\PLC", "unknown", "Scl", "Unknown", "None"),
         ]
         manager = _Manager()
-        return _TestV20VciService(manager, _V20Workspace(objects)), objects
+        return _TestV20VciService(manager, _V20Workspace(root, objects)), objects
 
     def test_compare_workspace_classifies_without_synchronizing(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -247,6 +248,15 @@ class VciIncrementalPullTests(unittest.TestCase):
             self.assertEqual(result["pulled"], 1)
             self.assertEqual(objects[1].sync_calls, ["ProjectToWorkspace"])
             self.assertTrue(all(not item.sync_calls for i, item in enumerate(objects) if i != 1))
+
+    def test_targeted_pull_rejects_another_workspace_root(self):
+        with tempfile.TemporaryDirectory() as temp:
+            service, objects = self._make_service(Path(temp))
+            service.workspace.RootPath = str(Path(temp) / "other")
+            with self.assertRaisesRegex(ValueError, "RootPath"):
+                service.pull_workspace_changed(local_path=temp, dry_run=False,
+                                               relative_paths=[r"\PLC\project.scl"])
+            self.assertTrue(all(not item.sync_calls for item in objects))
 
     def test_legacy_status_service_is_used_for_incremental_pull(self):
         with tempfile.TemporaryDirectory() as temp:

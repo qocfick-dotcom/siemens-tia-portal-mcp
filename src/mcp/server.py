@@ -1,4 +1,5 @@
 from __future__ import annotations
+from src.mcp.webapi import WEB_SPECS
 
 from typing import Any, Dict
 
@@ -57,6 +58,7 @@ class SuperPLCMCPServer:
                     "superplc_opcua_read",
                     "superplc_opcua_read_many",
                     "superplc_opcua_subscribe",
+                    "superplc_opcua_subscribe_alarms",
                     "superplc_opcua_poll",
                     "superplc_opcua_unsubscribe",
                     "superplc_opcua_write_preview",
@@ -69,6 +71,7 @@ class SuperPLCMCPServer:
                     "superplc_hmi_transfer_status",
                     "superplc_hmi_transfer_cancel",
                 ],
+                "webapi": list(WEB_SPECS),
                 "s7": [
                     "superplc_s7_probe",
                     "superplc_s7_connect",

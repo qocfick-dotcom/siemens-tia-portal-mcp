@@ -3,6 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 @unittest.skipUnless(__name__ == "__main__", "Run this script with the FieldLink checkout path")
@@ -42,7 +43,9 @@ class FieldLinkTests(unittest.TestCase):
             self.assertTrue(result["post_compare"]["verified"])
             self.assertEqual((service.manager.compiled, vci.saved), (1, 1))
 
-    def test_s7_read_and_reviewed_write(self):
+    @patch("src.device_guard._backend")
+    def test_s7_read_and_reviewed_write(self, backend):
+        from src.device_guard import Blocked
         from policy import DIRECT, card, classify
         from test_s7_runtime import FakeTransport, S7RuntimeService
 
@@ -66,10 +69,15 @@ class FieldLinkTests(unittest.TestCase):
         self.assertNotIn(args["token"], text)
         self.assertNotIn(args["confirmation"], text)
         # Simulate an approved call on the memory transport only.
+        owner = backend.return_value
+        owner.require_owner.return_value = "fieldlink-test"
         self.assertTrue(service.write_apply(**args)["verified"])
         self.assertIs(service.read(target)["value"], True)
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(Blocked, "already used"):
             service.write_apply(**args)
+        owner.require_owner.assert_called_once()
+        owner.finish.assert_called_once_with("fieldlink-test", "verified",
+                                            {"tool": name, "readback": True})
         self.assertEqual(len(transport.write_calls), 1)
 
 

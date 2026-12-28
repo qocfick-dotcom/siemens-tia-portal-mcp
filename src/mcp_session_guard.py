@@ -12,7 +12,7 @@ from src.mcp.observability import current_event_id
 
 CLIENT = contextvars.ContextVar("bridge_id", default="")
 _SESSION_ACTIONS = {"superplc_status", "superplc_connect", "superplc_scan_processes"}
-_RUNTIME = ("superplc_s7_", "superplc_opcua_")
+_RUNTIME = ("superplc_s7_", "superplc_opcua_", "superplc_webapi_")
 
 
 def atomic_json(path: Path, data):
@@ -64,7 +64,8 @@ class SharedSession:
             else:
                 self.last_change = previous
         self.instance = uuid.uuid4().hex
-        self.bound = {"tia": set(), "s7": set(), "opcua": set()}
+        self.manager._device_project_revision = self.instance
+        self.bound = {"tia": set(), "s7": set(), "opcua": set(), "webapi": set()}
         self.runtime_active = set()
         self.target = None
         self.last_event = None
@@ -125,6 +126,7 @@ class SharedSession:
             target = {"pid": int(process.Id), "project": str(getattr(mgr.project, "Path", "") or ""),
                       "plc": str(mgr.plc_display_name or ""), "hmi": str(mgr.hmi_device_name or "")}
         if target != self.target:
+            self.manager._device_project_revision = uuid.uuid4().hex
             self._invalidate()
             self.bound["tia"].clear()
             self.target = target
@@ -132,7 +134,7 @@ class SharedSession:
 
     def _changing(self, name, args):
         spec = self.services.tools.get_tool_spec(name)
-        if not spec or name in _SESSION_ACTIONS or name.endswith("_preview"):
+        if not spec or name in _SESSION_ACTIONS or name == "superplc_webapi_disconnect" or name.endswith("_preview"):
             return False
         dry_run = spec.input_schema.get("properties", {}).get("dry_run")
         if dry_run is not None and args.get("dry_run", dry_run.get("default")) is True:
@@ -188,7 +190,13 @@ class SharedSession:
                 return failure("SESSION.TARGET_CHANGED", "Call superplc_status and verify the shared TIA target first.")
             if name == "superplc_open_project" and self.target and not args.get("force"):
                 return failure("SESSION.ALREADY_OPEN", "A TIA session already exists. Check superplc_status.")
-        elif name.endswith(("_read", "_read_many", "_poll", "_write_preview", "_write_apply", "_disconnect")) and client not in binding:
+        elif scope == "webapi":
+            if name == "superplc_webapi_connect" and scope in self.runtime_active:
+                return failure("SESSION.RUNTIME_ACTIVE", "Verify webapi_status and disconnect before changing targets.")
+            if name not in {"superplc_webapi_certificate", "superplc_webapi_discover",
+                            "superplc_webapi_connect", "superplc_webapi_status"} and client not in binding:
+                return failure("SESSION.TARGET_CHANGED", "Verify superplc_webapi_status before using this session.")
+        elif name.endswith(("_read", "_read_many", "_poll", "_subscribe_alarms", "_write_preview", "_write_apply", "_disconnect")) and client not in binding:
             return failure("SESSION.TARGET_CHANGED", f"Verify superplc_{scope}_status before controlling this connection.")
 
         if name in {"superplc_change_transaction", "superplc_import_blocks"} and "expected_target" in args:
@@ -215,7 +223,17 @@ class SharedSession:
         if changing:
             if scope == "tia":
                 self._invalidate()
-            event.update(target=self.target, state="running")
+                # Any ordinary engineering change invalidates earlier download/transfer
+                # decisions. A pending apply must itself keep the same revision.
+                if name not in {"superplc_download_apply", "superplc_hmi_transfer_apply",
+                                "superplc_hmi_transfer_cancel"}:
+                    self.manager._device_project_revision = uuid.uuid4().hex
+            target = self.target
+            if scope == "webapi":
+                state = self.manager._webapi_service.dispatch("superplc_webapi_status", {})
+                target = {k: state.get(k) for k in ("host", "port", "certificate_sha256", "connected_at")}
+                event["protocol"] = "webapi"
+            event.update(target=target, state="running")
             atomic_json(self.journal, event)
 
         state = "unknown"
@@ -224,6 +242,25 @@ class SharedSession:
             progress("dispatch")
             result = self.services.call_tool(name, args)
             ok = result.get("ok", True)
+            error = result.get("error") or {}
+            outcome = error.get("outcome") if isinstance(error, dict) else None
+            if ok and name == "superplc_download_preview" and self.recovery:
+                # Keep the read-only route visible. The same broker would
+                # reject an apply until this prior event has been reviewed.
+                preview = result["data"]["result"]
+                preview["can_apply"] = False
+                preview["blockers"] = [*preview.get("blockers", []), "SESSION.REVIEW_REQUIRED"]
+                preview["recovery_event_id"] = self.recovery["event_id"]
+            if name == "superplc_download_apply":
+                data = result.get("data") or {}
+                event["dispatch"] = data.get("dispatch", "unknown")
+                if isinstance(error, dict) and error.get("code"):
+                    event["error_code"] = error["code"]
+                if (not ok and event["dispatch"] == "not_dispatched" and result.get("status") == "blocked"
+                        and outcome == "no_side_effect" and "result" not in data):
+                    # Even if a route/status read timed out or lost a stale
+                    # handle, the native download was never dispatched.
+                    state = "failed"
             if scope == "tia":
                 if not ok and is_disposed(result):
                     self._forget_stale()
@@ -244,8 +281,9 @@ class SharedSession:
                     self.runtime_active.discard(scope)
             elif ok and name.endswith("_status"):
                 binding.add(client)
-            error = result.get("error") or {}
-            outcome = error.get("outcome") if isinstance(error, dict) else None
+            if changing and scope == "webapi":
+                receipt = result.get("data", {}).get("result") or {}
+                event["outcome"] = receipt.get("outcome") or outcome or ("completed" if ok else "unknown")
             if ok:
                 state = "succeeded"
             elif outcome not in ("pending", "unknown") and "timed out" not in str(error).lower():

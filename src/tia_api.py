@@ -1,4 +1,6 @@
 from __future__ import annotations
+from src.mcp.webapi import WEB_CHANGES, WEB_SPECS
+from src.device_guard import Blocked, Unverified
 
 import json
 import os
@@ -9,6 +11,7 @@ from typing import Any, Dict
 from src.mcp.schemas import artifact, base_response
 from src.tia_code_transform_service import compile_result_ok
 from src.tia_connection_state import ConnectionState
+from src.tia_online_service import DownloadNotDispatched, DownloadUnverified
 
 
 class TiaApiFacade:
@@ -116,6 +119,14 @@ class TiaApiFacade:
         try:
             result = method(**payload) if payload else method()
             return self._api_response(True, action, result=self._strip_invalid_unicode(result))
+        except Blocked as exc:
+            return base_response(False, action, data={"dispatch": "not_dispatched"}, error=dict(
+                code="G97.OWNER_CONFIRMATION", category="precondition", outcome="no_side_effect",
+                message=str(exc), retryable=False)) | {"status": "blocked"}
+        except (Unverified, TimeoutError) as exc:
+            return self._api_response(False, action, error=dict(code=getattr(exc, "code", "DEVICE.UNVERIFIED"),
+                category="verification", outcome=getattr(exc, "state", "unknown"), retryable=False,
+                message=self._safe_error_message(exc)))
         except Exception as exc:
             return self._api_response(False, action, error=self._safe_error_message(exc))
 
@@ -150,15 +161,26 @@ class TiaApiFacade:
 
     def api_download_apply(self, **payload):
         clean = {key: value for key, value in payload.items() if value not in (None, "")}
-        reply = self._online_call("download_apply", self.manager.download_apply, **clean)
-        if reply.get("ok"):
-            result = reply["data"]["result"]
-            state = str(result.get("result_state", "") if isinstance(result, dict) else "")
-            if state.lower() not in {"success", "warning", "successwithwarnings"}:
-                return self._api_response(False, "download_apply", result=result, error=dict(
-                    code="DOWNLOAD.UNVERIFIED", category="verification", outcome="unknown",
-                    message=f"Download state {state or 'missing'}. Check device and event before any further action."))
-        return reply
+        try:
+            result = self._strip_invalid_unicode(self.manager.download_apply(**clean))
+        except DownloadNotDispatched as exc:
+            return base_response(False, "download_apply", data={"dispatch": "not_dispatched"}, error=dict(
+                code=exc.code, category="precondition", outcome="no_side_effect",
+                message=self._strip_invalid_unicode(str(exc)))) | {"status": "blocked"}
+        except Exception as exc:
+            # Do not let a phrase such as "busy" or "must be offline" in a
+            # native exception turn an attempted download into a safe retry.
+            attempted = isinstance(exc, DownloadUnverified)
+            return self._api_response(False, "download_apply", dispatch="dispatched" if attempted else "unknown",
+                error=dict(code=exc.code if attempted else "DOWNLOAD.UNVERIFIED",
+                           category="verification", outcome="unknown",
+                           message=self._strip_invalid_unicode(self._safe_error_message(exc))))
+        state = str(result.get("result_state", "") if isinstance(result, dict) else "")
+        if state.lower() not in {"success", "warning", "successwithwarnings"}:
+            return self._api_response(False, "download_apply", dispatch="dispatched", result=result, error=dict(
+                code="DOWNLOAD.UNVERIFIED", category="verification", outcome="unknown",
+                message=f"Download state {state or 'missing'}. Check device and event before any further action."))
+        return self._api_response(True, "download_apply", dispatch="dispatched", result=result)
 
     def api_upload_preview(self, **payload):
         return self._online_call("upload_preview", self.manager.upload_preview, **payload)
@@ -861,8 +883,8 @@ class TiaApiFacade:
             "vci_available": bool(result.get("vci_available")),
             "backend_mode": result.get("backend_mode"),
             "requested_tia_workspace_name": selected_name,
-            "workspace_found": bool(result.get("workspace_found")),
-            "workspace_source": result.get("workspace_source") or "",
+            "workspace_found": bool(result.get("tia_workspace_found", result.get("workspace_found"))),
+            "workspace_source": result.get("tia_workspace_source", result.get("workspace_source")) or "",
             "workspace_count": len(workspace_summaries),
             "workspace_summaries": workspace_summaries,
             "selected_config_member_snapshot": selected_snapshot,
@@ -1426,6 +1448,34 @@ class TiaApiFacade:
         if normalized_action.startswith("superplc_"):
             normalized_action = normalized_action[len("superplc_"):]
 
+        if "superplc_" + normalized_action in WEB_SPECS:
+            changing = "superplc_" + normalized_action in WEB_CHANGES
+            try:
+                result = self.manager._webapi_service.dispatch("superplc_" + normalized_action, payload)
+                if changing and result.get("ok") is False:
+                    outcome = result.get("outcome", "unknown")
+                    issue = result.get("error") or {}
+                    code = issue.get("code") if isinstance(issue, dict) else None
+                    return self._api_response(False, normalized_action, result=self._strip_invalid_unicode(result),
+                                              error=dict(code="WEBAPI." + str(code or outcome.upper()),
+                                                         category="webapi", outcome=outcome, retryable=False,
+                                                         message=f"Web API outcome: {outcome}. Check the individual results. Do not replay."))
+                if normalized_action in ("webapi_read", "webapi_cpu_status") and not result.get("good"):
+                    issue = result.get("error") or result.get("errors", {}).get("Plc.ReadOperatingMode")
+                    return self._api_response(False, normalized_action, result=result,
+                                              error=issue or "Bad Web API sample.")
+                if normalized_action == "webapi_cpu_info" and not result.get("values"):
+                    return self._api_response(False, normalized_action, result=result,
+                                              error="No requested CPU information available. Check result.errors.")
+                return self._api_response(True, normalized_action, result=self._strip_invalid_unicode(result))
+            except Exception as exc:
+                state = getattr(exc, "state", "not_sent" if isinstance(exc, (ValueError, TypeError)) else "unknown")
+                outcome = "rejected" if state == "failed" else state
+                return self._api_response(False, normalized_action, error=dict(
+                    code="WEBAPI." + str(getattr(exc, "code", "ERROR")),
+                    outcome=outcome if changing else "no_side_effect", retryable=False,
+                    category="webapi", message=self._safe_error_message(exc)))
+
         if normalized_action in self._EXTENSION_ACTIONS:
             return self.api_extension(normalized_action, payload)
 
@@ -1483,6 +1533,7 @@ class TiaApiFacade:
             "opcua_read",
             "opcua_read_many",
             "opcua_subscribe",
+            "opcua_subscribe_alarms",
             "opcua_poll",
             "opcua_unsubscribe",
             "opcua_write_preview",

@@ -7,10 +7,12 @@ from typing import Any, Dict, List, Optional
 
 from src.mcp.schemas import DEFAULT_TOOL_SPECS, ToolSpec, artifact, base_response
 from src.lad.local import SPECS as LAD_LOCAL, run as run_lad
+from src.mcp.webapi import WEB_READS, WEB_SPECS
 
 
 # Positive list only. Low danger does not imply read-only (save, disconnect, export).
 READ_ONLY_TOOLS = frozenset({
+    *WEB_READS, "superplc_webapi_certificate",
     "superplc_lad_read", "superplc_lad_compare", "superplc_lad_validate",
     "superplc_status", "superplc_project_tree", "superplc_read_block", "superplc_read_tag_table", "superplc_read_hmi", "superplc_xref", "superplc_unused_tags",
     "superplc_hw_read_device", "superplc_hw_read_module_addresses", "superplc_hw_list_profidrive_identifiers",
@@ -24,7 +26,7 @@ READ_ONLY_TOOLS = frozenset({
 _OPERATION_NOTES = {
     "superplc_change_transaction": "普通同步只调一次。明确路径、dry_run=false 即执行，内置预检、编译、保存和回比。",
     "superplc_vci_prepare_edit": "会更新工作区文件。仅用于编辑准备，查询差异用 compare。conflict/blocked 时保护本地修改。",
-    "superplc_download_apply": "核对 download_preview、设备身份和装载范围。V18 先断开工程联机并复核 Offline。未授权不启停。未知回调停止。",
+    "superplc_download_apply": "核对 download_preview、设备身份和装载范围。仅 Offline、can_apply=true 且 blockers 为空时可提交本人确认。禁止自动断开联机。未授权不启停。未知回调停止。",
     "superplc_upload_apply": "先核对 upload_preview 与明确的上传授权。未知回调停止。",
     "superplc_hmi_transfer_apply": "限已支持的 V18 Classic KTP900 以太网软件传输。先核对能力、预览、IP 和阻断项，使用本次短效令牌。禁止 OS 更新及恢复出厂。",
     "superplc_s7_write_apply": "核对精确白名单和预览。禁止输入区，输出逐项授权。用单次令牌并回读。",
@@ -36,6 +38,7 @@ _OPERATION_NOTES = {
 
 class SuperPLCMCPTools:
     ACTIVE_TOOLS = {
+        *WEB_SPECS,
         *LAD_LOCAL,
         "superplc_import_blocks",
         'superplc_hmi_export_connection',
@@ -136,6 +139,7 @@ class SuperPLCMCPTools:
         "superplc_opcua_read",
         "superplc_opcua_read_many",
         "superplc_opcua_subscribe",
+        "superplc_opcua_subscribe_alarms",
         "superplc_opcua_poll",
         "superplc_opcua_unsubscribe",
         "superplc_opcua_write_preview",
@@ -328,6 +332,7 @@ class SuperPLCMCPTools:
 
     def _ensure_connected(self, name: str) -> Optional[Dict[str, Any]]:
         no_connection_tools = {
+            *WEB_SPECS,
             "superplc_hmi_generate_layout",
             "superplc_status",
             "superplc_vci_dirty_files",
@@ -347,6 +352,7 @@ class SuperPLCMCPTools:
             "superplc_opcua_read",
             "superplc_opcua_read_many",
             "superplc_opcua_subscribe",
+            "superplc_opcua_subscribe_alarms",
             "superplc_opcua_poll",
             "superplc_opcua_unsubscribe",
             "superplc_opcua_write_preview",
@@ -683,6 +689,9 @@ class SuperPLCMCPTools:
 
         if name == "superplc_connect":
             return self.tia_manager.dispatch_api("connect", arguments)
+
+        if name in WEB_SPECS:
+            return self.tia_manager.dispatch_api(name, arguments)
 
         if name.startswith("superplc_opcua_"):
             return self.tia_manager.dispatch_api(name, arguments)

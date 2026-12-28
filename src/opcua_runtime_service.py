@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+from urllib.parse import urlsplit
+
+from src.device_guard import Blocked, Changed, Operation, Unverified, canonical, digest
 import hashlib
 import json
 import os
@@ -9,7 +12,7 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import TimeoutError as FutureTimeoutError
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, is_dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
@@ -28,7 +31,7 @@ def _iso(value: Any) -> Optional[str]:
 def _json_value(value: Any) -> Any:
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
-    if isinstance(value, bytes):
+    if isinstance(value, (bytes, bytearray)):
         return {"encoding": "hex", "value": value.hex()}
     if isinstance(value, datetime):
         return _iso(value)
@@ -36,9 +39,35 @@ def _json_value(value: Any) -> Any:
         return [_json_value(item) for item in value]
     if isinstance(value, dict):
         return {str(key): _json_value(item) for key, item in value.items()}
-    if hasattr(value, "__dict__"):
-        return str(value)
+    if is_dataclass(value):
+        # asyncua represents decoded UDTs, LocalizedText and ExtensionObjects as
+        # dataclasses. Keep opaque bodies as hex rather than guessing a layout.
+        return {
+            f.name: _json_value(getattr(value, f.name))
+            for f in fields(value) if not f.name.startswith("_")
+        }
     return str(value)
+
+
+_EVENT_FIELDS = (
+    "EventId", "EventType", "SourceNode", "SourceName", "Time", "ReceiveTime",
+    "Message", "Severity", "ConditionName", "Retain", "ActiveState/Id", "AckedState/Id",
+)
+
+
+def _event_filter():
+    from asyncua import ua
+
+    # Include simple notifications as well as stateful alarms. A fixed select
+    # list avoids recursively browsing every subtype at subscription time.
+    result = ua.EventFilter()
+    for path in _EVENT_FIELDS:
+        item = ua.SimpleAttributeOperand()
+        item.TypeDefinitionId = ua.NodeId(ua.ObjectIds.BaseEventType)
+        item.AttributeId = ua.AttributeIds.Value
+        item.BrowsePath = [ua.QualifiedName(part, 0) for part in path.split("/")]
+        result.SelectClauses.append(item)
+    return result
 
 
 def _fingerprint(certificate: bytes) -> str:
@@ -56,7 +85,10 @@ class _AsyncLoop:
 
     def _run(self) -> None:
         asyncio.set_event_loop(self.loop)
-        self.loop.run_forever()
+        try:
+            self.loop.run_forever()
+        finally:
+            self.loop.close()
 
     def call(self, coroutine, timeout: float = 30.0):
         future = asyncio.run_coroutine_threadsafe(coroutine, self.loop)
@@ -84,6 +116,7 @@ class _SubscriptionState:
     sampling_interval_ms: float
     queue_size: int
     max_events: int
+    alarms: bool = False
     subscription: Any = None
     events: deque = field(default_factory=deque)
     next_sequence: int = 1
@@ -99,14 +132,28 @@ class _SubscriptionHandler:
     def datachange_notification(self, node, value, data) -> None:
         monitored = getattr(data, "monitored_item", None)
         data_value = getattr(monitored, "Value", None)
+        status = getattr(data_value, "StatusCode", None)
+        good = status is not None and status.is_good()
         self.service._record_event(
             self.subscription_id,
             {
                 "node_id": node.nodeid.to_string(),
-                "value": _json_value(value),
-                "status": str(getattr(data_value, "StatusCode", "")),
+                "good": good,
+                **({"value": _json_value(value)} if good else {}),
+                "status": str(status),
                 "source_timestamp": _iso(getattr(data_value, "SourceTimestamp", None)),
                 "server_timestamp": _iso(getattr(data_value, "ServerTimestamp", None)),
+            },
+        )
+
+    def event_notification(self, event) -> None:
+        self.service._record_event(
+            self.subscription_id,
+            {
+                "event": "opcua_event",
+                "fields": {
+                    key: _json_value(getattr(event, key, None)) for key in _EVENT_FIELDS
+                },
             },
         )
 
@@ -129,6 +176,8 @@ class OpcUaRuntimeService:
         self._async_connect_lock = asyncio.Lock()
         self._lock = threading.RLock()
         self._client = None
+        self._metadata_protocol = None
+        self._metadata: Dict[str, tuple] = {}
         self._endpoint_url = ""
         self._connected = False
         self._connecting = False
@@ -138,6 +187,7 @@ class OpcUaRuntimeService:
         self._subscriptions: Dict[str, _SubscriptionState] = {}
         self._write_allowlist: Dict[str, Dict[str, Any]] = {}
         self._write_tokens: Dict[str, Dict[str, Any]] = {}
+        self._generation = ""
         self._connect_options: Dict[str, Any] = {}
         self._supervisor_future = None
         self._closed = False
@@ -346,10 +396,8 @@ class OpcUaRuntimeService:
             self._connecting = True
             try:
                 if self._client is not None:
-                    try:
-                        await self._client.disconnect()
-                    except Exception:
-                        pass
+                    # Explicit endpoint replacement must not carry over old events.
+                    await self._disconnect()
                 client = await self._configure_client(options)
                 await client.connect(
                     auto_reconnect=True,
@@ -357,6 +405,7 @@ class OpcUaRuntimeService:
                     reconnect_request_timeout=float(options.get("timeout", 10.0)),
                 )
                 self._client = client
+                self._generation = secrets.token_hex(16)
                 self._endpoint_url = options["endpoint_url"]
                 self._connect_options = dict(options)
                 self._connected = True
@@ -390,6 +439,8 @@ class OpcUaRuntimeService:
         )
 
     async def _disconnect(self, clear_subscriptions: bool = True) -> None:
+        self._write_tokens.clear()
+        self._generation = ""
         if self._supervisor_future is not None:
             self._supervisor_future.cancel()
             self._supervisor_future = None
@@ -400,6 +451,8 @@ class OpcUaRuntimeService:
                 pass
         self._client = None
         self._connected = False
+        self._metadata.clear()
+        self._metadata_protocol = None
         if clear_subscriptions:
             self._subscriptions.clear()
 
@@ -454,37 +507,93 @@ class OpcUaRuntimeService:
                 self._last_error = str(exc)
 
     async def _read_node(self, node_id: str) -> Dict[str, Any]:
-        client = self._require_client()
-        node = client.get_node(node_id)
-        data_value = await node.read_data_value()
-        return {
-            "node_id": node.nodeid.to_string(),
-            "browse_name": str(await node.read_browse_name()),
-            "display_name": str((await node.read_display_name()).Text),
-            "value": _json_value(data_value.Value.Value),
-            "variant_type": str(data_value.Value.VariantType),
-            "status": str(data_value.StatusCode),
-            "good": bool(data_value.StatusCode.is_good()),
-            "source_timestamp": _iso(data_value.SourceTimestamp),
-            "server_timestamp": _iso(data_value.ServerTimestamp),
-        }
+        item = (await self._read_many([node_id]))["items"][0]
+        if not item.pop("ok"):
+            raise RuntimeError(item["error"])
+        return item
 
     def read(self, node_id: str) -> Dict[str, Any]:
         return self._loop.call(self._read_node(node_id), timeout=15)
 
     async def _read_many(self, node_ids: List[str]) -> Dict[str, Any]:
+        from asyncua import ua
+
         if len(node_ids) > 500:
             raise ValueError("read_many supports at most 500 nodes.")
-        results = await asyncio.gather(
-            *(self._read_node(node_id) for node_id in node_ids),
-            return_exceptions=True,
-        )
-        items = []
-        for node_id, result in zip(node_ids, results):
-            if isinstance(result, Exception):
-                items.append({"node_id": node_id, "ok": False, "error": str(result)})
-            else:
-                items.append({"ok": True, **result})
+        client = self._require_client()
+        protocol = client.uaclient.protocol
+        if self._metadata_protocol is not protocol:
+            self._metadata.clear()
+            self._metadata_protocol = protocol
+
+        def check_session():
+            if (client is not self._client or not self._connected or self._connecting
+                    or client.uaclient.protocol is not protocol):
+                raise RuntimeError("OPC UA session changed during read. Discarding the batch.")
+
+        async def batch(nodes, attribute):
+            check_session()
+            results = await client.read_attributes(nodes, attribute)
+            check_session()
+            if len(results) != len(nodes):
+                raise RuntimeError("OPC UA response length mismatch. Discarding the batch.")
+            return results
+
+        items = [{"node_id": node_id, "ok": False, "good": False} for node_id in node_ids]
+        valid = []
+        for item in items:
+            try:
+                node = client.get_node(item["node_id"])
+                item["node_id"] = node.nodeid.to_string()
+                valid.append((item, node))
+            except Exception as exc:
+                item["error"] = str(exc)
+        if not valid:
+            return {"items": items, "count": len(items)}
+
+        values = await batch([node for _, node in valid], ua.AttributeIds.Value)
+        missing, names_by_node = {}, {}
+        for (item, node), dv in zip(valid, values):
+            key = item["node_id"]
+            try:
+                item.update(
+                    browse_name=None, display_name=None, status=str(dv.StatusCode),
+                    variant_type=str(dv.Value.VariantType) if dv.Value is not None else None,
+                    source_timestamp=_iso(dv.SourceTimestamp),
+                    server_timestamp=_iso(dv.ServerTimestamp),
+                )
+                if dv.StatusCode is None or not dv.StatusCode.is_good():
+                    item["error"] = getattr(dv.StatusCode, "name", "Missing status code")
+                    continue
+                if dv.Value is None or dv.Value.Value is None:
+                    item["error"] = "Missing OPC UA value"
+                    continue
+                item.update(value=_json_value(dv.Value.Value), ok=True, good=True)
+                if key in self._metadata:
+                    names_by_node[key] = self._metadata[key]
+                else:
+                    missing[key] = node
+            except Exception as exc:
+                item["error"] = str(exc)
+
+        # One Value request per batch. Only names are cached, never process values.
+        if missing:
+            nodes = list(missing.values())
+            names = await batch(nodes, ua.AttributeIds.BrowseName)
+            labels = await batch(nodes, ua.AttributeIds.DisplayName)
+            if len(self._metadata) + len(missing) > 2048:
+                self._metadata.clear()
+            for key, name, label in zip(missing, names, labels):
+                browse_name = (str(name.Value.Value) if name.StatusCode
+                               and name.StatusCode.is_good() and name.Value else None)
+                display_name = (getattr(label.Value.Value, "Text", None) if label.StatusCode
+                                and label.StatusCode.is_good() and label.Value else None)
+                names_by_node[key] = (browse_name, display_name)
+                if browse_name is not None and display_name is not None:
+                    self._metadata[key] = names_by_node[key]
+        for item, _ in valid:
+            if item["ok"]:
+                item["browse_name"], item["display_name"] = names_by_node[item["node_id"]]
         return {"items": items, "count": len(items)}
 
     def read_many(self, node_ids: List[str]) -> Dict[str, Any]:
@@ -566,24 +675,62 @@ class OpcUaRuntimeService:
     async def _subscribe(self, state: _SubscriptionState) -> Dict[str, Any]:
         client = self._require_client()
         handler = _SubscriptionHandler(self, state.subscription_id)
+        nodes = [client.get_node(node_id) for node_id in state.node_ids]
         subscription = await client.create_subscription(
             state.publishing_interval_ms, handler
         )
-        nodes = [client.get_node(node_id) for node_id in state.node_ids]
-        handles = await subscription.subscribe_data_change(
-            nodes,
-            queuesize=state.queue_size,
-            sampling_interval=state.sampling_interval_ms,
-        )
+        try:
+            if state.alarms:
+                handle = await subscription.subscribe_alarms_and_conditions(
+                    sourcenode=nodes[0], evfilter=_event_filter(), queuesize=state.queue_size
+                )
+                handles = [handle]
+            else:
+                handles = await subscription.subscribe_data_change(
+                    nodes,
+                    queuesize=state.queue_size,
+                    sampling_interval=state.sampling_interval_ms,
+                )
+            if client is not self._client or self._subscriptions.get(state.subscription_id) is not state:
+                raise RuntimeError("OPC UA session changed while subscribing.")
+        except (Exception, asyncio.CancelledError):
+            try:
+                await subscription.delete()
+            except Exception:
+                pass
+            raise
         state.subscription = subscription
         return {
             "subscription_id": state.subscription_id,
             "node_ids": state.node_ids,
             "handles": [str(handle) for handle in handles],
             "publishing_interval_ms": state.publishing_interval_ms,
-            "sampling_interval_ms": state.sampling_interval_ms,
+            **({"event_fields": list(_EVENT_FIELDS), "future_events_only": True}
+               if state.alarms else {"sampling_interval_ms": state.sampling_interval_ms}),
             "max_events": state.max_events,
         }
+
+    def subscribe_alarms(
+        self,
+        *,
+        source_node_id: str = "i=2253",
+        publishing_interval_ms: float = 500.0,
+        queue_size: int = 100,
+        max_events: int = 10000,
+    ) -> Dict[str, Any]:
+        """Listen for new events only. No ConditionRefresh, acknowledgment or PLC method calls."""
+        if not source_node_id.strip():
+            raise ValueError("A source_node_id is required.")
+        if not 50 <= publishing_interval_ms <= 60000 or not 1 <= queue_size <= 1000:
+            raise ValueError("Publishing must be 50..60000 ms and queue_size 1..1000.")
+        if not 100 <= max_events <= 100000:
+            raise ValueError("max_events must be between 100 and 100000.")
+        return self._install_subscription(_SubscriptionState(
+            subscription_id=secrets.token_urlsafe(12),
+            node_ids=[source_node_id], publishing_interval_ms=float(publishing_interval_ms),
+            sampling_interval_ms=0, queue_size=int(queue_size), max_events=int(max_events),
+            alarms=True,
+        ))
 
     def subscribe(
         self,
@@ -609,6 +756,10 @@ class OpcUaRuntimeService:
             queue_size=int(queue_size),
             max_events=int(max_events),
         )
+        return self._install_subscription(state)
+
+    def _install_subscription(self, state: _SubscriptionState) -> Dict[str, Any]:
+        subscription_id = state.subscription_id
         with self._lock:
             self._subscriptions[subscription_id] = state
         try:
@@ -686,49 +837,94 @@ class OpcUaRuntimeService:
         if rule is None:
             raise PermissionError(f"Node is not in the write allowlist: {node_id}")
         self._validate_write_value(rule, value)
+        client = self._require_client()
+        protocol = client.uaclient.protocol
+        generation = self._generation
+        rule_hash = digest(rule)
         current = self.read(node_id)
+        if (not generation or self._connecting or self._generation != generation
+                or client is not self._client or protocol is not client.uaclient.protocol
+                or current.get("good") is not True or digest(self._write_allowlist.get(node_id)) != rule_hash):
+            raise Blocked("OPC UA session, rule or sample changed. Preview again.")
         token = secrets.token_urlsafe(24)
         expires_at = time.time() + max(10, min(int(token_ttl_seconds), 300))
         self._write_tokens[token] = {
-            "node_id": node_id,
-            "value": value,
-            "expires_at": expires_at,
-            "used": False,
+            "node_id": node_id, "value": json.loads(canonical(value)), "expires_at": expires_at,
+            "generation": generation, "protocol": protocol, "rule": rule_hash,
+            "before": canonical(current["value"]), "variant": current["variant_type"],
         }
         return {
-            "node_id": node_id,
-            "current": current,
-            "proposed_value": _json_value(value),
+            "node_id": node_id, "current": current, "proposed_value": _json_value(value),
             "rule": {key: rule.get(key) for key in ("data_type", "min", "max", "description")},
             "write_token": token,
             "expires_at": datetime.fromtimestamp(expires_at, timezone.utc).isoformat(),
         }
 
-    async def _write(self, node_id: str, value: Any) -> Dict[str, Any]:
+    async def _write(self, token):
+        pending = self._write_tokens.get(token)
+        if not pending:
+            raise Blocked("Unknown or already used OPC UA write token.")
+        key, value = pending["node_id"], pending["value"]
         client = self._require_client()
-        node = client.get_node(node_id)
-        await node.write_value(value)
-        return await self._read_node(node_id)
+
+        def same_session():
+            return (self._connected and not self._connecting and client is self._client
+                    and self._generation == pending["generation"] and self._generation
+                    and client.uaclient.protocol is pending["protocol"])
+
+        def check():
+            rule = self._write_allowlist.get(key)
+            if (not same_session() or rule is None or digest(rule) != pending["rule"]
+                    or time.time() >= pending["expires_at"] or self._write_tokens.get(token) is not pending):
+                self._write_tokens.pop(token, None)
+                raise Blocked("OPC UA token expired, consumed or session/allowlist changed.")
+            self._validate_write_value(rule, value)
+
+        check()
+        try:
+            current = await self._read_node(key)
+        except Exception as exc:
+            raise Blocked("OPC UA pre-write quality or session invalid. No write sent.") from exc
+        check()
+        if (current.get("good") is not True or pending["before"] != canonical(current["value"])
+                or pending["variant"] != current["variant_type"]):
+            self._write_tokens.pop(token, None)
+            raise Blocked("OPC UA value or quality changed after preview.")
+        url = urlsplit(self._endpoint_url)
+        if url.username is not None or url.password is not None or url.query or url.fragment:
+            raise Blocked("A credential-free OPC UA endpoint is required.")
+        node = client.get_node(key)
+        target = dict(endpoint=self._endpoint_url, generation=self._generation, node_id=key)
+        params = dict(before=current["value"], value=value, variant=pending["variant"],
+                      rule_sha256=pending["rule"], token_hash=digest(token),
+                      expires_at=pending["expires_at"])
+        with Operation("superplc_opcua_write_apply", "write", target, params) as op:
+            try:
+                check()
+            except Exception:
+                op.mark("changed", dispatched=False)
+                raise
+            self._write_tokens.pop(token)
+            try:
+                await node.write_value(value)
+                if not same_session():
+                    raise RuntimeError("OPC UA session changed during write.")
+                result = await self._read_node(key)
+                if not same_session() or result.get("good") is not True:
+                    raise RuntimeError("OPC UA readback not trustworthy.")
+            except Exception as exc:
+                raise Unverified("OPC UA write outcome unknown. Do not replay.") from exc
+            if result["variant_type"] != pending["variant"] or canonical(result["value"]) != canonical(value):
+                op.mark("changed", readback=result["value"])
+                raise Changed("OPC UA write verification failed. Do not replay.")
+            op.mark("verified", readback=result["value"])
+            return dict(written=True, verified=True, previous_value=current["value"],
+                        result=result, owner_event=op.event)
 
     def write_apply(self, *, write_token: str, confirmation: str) -> Dict[str, Any]:
         if confirmation != "WRITE_OPCUA_VALUE":
             raise RuntimeError("Set confirmation='WRITE_OPCUA_VALUE' to execute.")
-        record = self._write_tokens.get(write_token)
-        if record is None:
-            raise PermissionError("Unknown write token.")
-        if record["used"]:
-            raise PermissionError("Write token was already used.")
-        if time.time() > record["expires_at"]:
-            self._write_tokens.pop(write_token, None)
-            raise PermissionError("Write token expired.")
-        record["used"] = True
-        try:
-            result = self._loop.call(
-                self._write(record["node_id"], record["value"]), timeout=15
-            )
-            return {"written": True, "result": result}
-        finally:
-            self._write_tokens.pop(write_token, None)
+        return self._loop.call(self._write(write_token), timeout=15)
 
     def close(self) -> None:
         if self._closed:

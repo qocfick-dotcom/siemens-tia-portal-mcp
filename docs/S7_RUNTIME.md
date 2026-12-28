@@ -1,5 +1,7 @@
 # SuperPLC S7 runtime tools
 
+S7 write requests require a separate G97 owner decision, in addition to the preview token and confirmation parameter. See [deployment requirements](../README.md#设备操作依赖).
+
 Classic S7 PUT/GET is the default SuperPLC runtime-debug transport. OPC UA remains
 available as an optional secure/symbolic transport; it is not removed or used as a
 silent fallback.
@@ -11,7 +13,22 @@ silent fallback.
 - DB variables use standard (non-optimized) block access and have stable absolute
   offsets.
 - Optimized DBs are not guessed or read through classic S7. Use OPC UA for those
-  variables or expose them through a standard debug DB.
+  variables or use the [Siemens Web API](WEBAPI_RUNTIME.md) when already enabled.
+
+## CPU status in 3.3.0
+
+`superplc_s7_status(include_diagnostics=true)` returns a current SZL 0x0424 sample
+under `diagnostics`. Check `operating_mode`, `cpu_state_quality`, `cpu_state_source`,
+`driver_version` and `cpu_state_observed_at`. Invalid, unavailable or unrecognized
+records return UNKNOWN with Bad quality. No fallback to a cached RUN value.
+Use `operating_mode` for STARTUP, HOLD and DEFECT. The deprecated `cpu_state`
+field folds these modes to STOP for compatibility. Session connectivity alone
+does not establish CPU mode. Identity, communication data and PLC clock may
+fail independently. The PLC clock value has no assumed time zone.
+
+The old 3.0.0 decoder always returned RUN when invoked. The upstream
+[3.5.0 change](https://github.com/gijzelaerr/python-snap7/releases/tag/3.5.0)
+introduced real SZL reads. This install pins 3.9.0 with newer diagnostic decoders.
 
 Classic S7 PUT/GET is not encrypted. Never expose it to the Internet or an untrusted
 network.
@@ -60,6 +77,11 @@ A target may also be a catalog symbol such as `DB_Auto.Step`.
 
 Supported first-release data types include Bool, Byte/SInt/USInt, Word/Int/UInt,
 DWord/DInt/UDInt, Real/LReal, Char, Time, and `String[n]`.
+
+3.3 adds read-only LINT, ULINT, LWORD and LTIME (decimal strings, LTIME in ns),
+WCHAR, WSTRING[n], DATE, TOD, DT, DTL, LTOD and LDT. Date/time values use
+ISO text. Prefer explicit types for absolute addresses. These types are
+excluded from write allowlists. Malformed values are reported per field.
 
 ## Batch reading and watches
 

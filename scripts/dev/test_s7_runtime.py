@@ -1,6 +1,8 @@
 import time
 import unittest
+from unittest.mock import patch
 
+from src.device_guard import Blocked
 from src.s7_runtime_service import S7RuntimeService
 
 
@@ -68,7 +70,8 @@ class S7RuntimeTests(unittest.TestCase):
         self.assertEqual(result["request_chunks"], 1)
         self.assertEqual(self.fake.read_calls[-1], ("DB", 12, 4, 3))
 
-    def test_write_preview_apply_and_replay_block(self):
+    @patch("src.device_guard._backend")
+    def test_write_preview_apply_and_replay_block(self, backend):
         self.service.connect(
             "192.0.2.1",
             write_allowlist=[
@@ -76,13 +79,33 @@ class S7RuntimeTests(unittest.TestCase):
             ],
         )
         preview = self.service.write_preview("Debug.Enable", True)
+        owner = backend.return_value
+        owner.require_owner.return_value = "memory-write"
         applied = self.service.write_apply(preview["token"], "WRITE_S7_VALUE")
         self.assertTrue(applied["verified"])
+        self.assertEqual(applied["owner_event"], "memory-write")
         self.assertTrue(self.service.read("Debug.Enable")["value"])
-        with self.assertRaisesRegex(RuntimeError, "already used"):
+        with self.assertRaisesRegex(Blocked, "already used"):
             self.service.write_apply(preview["token"], "WRITE_S7_VALUE")
+        owner.require_owner.assert_called_once()
+        owner.finish.assert_called_once_with("memory-write", "verified",
+                                            {"tool": "superplc_s7_write_apply", "readback": True})
+        self.assertEqual(len(self.fake.write_calls), 1)
 
-    def test_write_compare_and_set_rejects_changed_value(self):
+    @patch("src.device_guard._backend")
+    def test_write_denied_without_owner(self, backend):
+        self.service.connect("192.0.2.1", write_allowlist=[{"address": "M100.0", "data_type": "Bool"}])
+        preview = self.service.write_preview("Debug.Enable", True)
+        owner = backend.return_value
+        owner.require_owner.side_effect = PermissionError("owner denied")
+        with self.assertRaisesRegex(Blocked, "owner denied"):
+            self.service.write_apply(preview["token"], "WRITE_S7_VALUE")
+        owner.finish.assert_not_called()
+        self.assertEqual(self.fake.write_calls, [])
+        self.assertFalse(self.service.read("Debug.Enable")["value"])
+
+    @patch("src.device_guard._backend")
+    def test_write_compare_and_set_rejects_changed_value(self, backend):
         self.service.connect(
             "192.0.2.1",
             write_allowlist=[
@@ -97,8 +120,10 @@ class S7RuntimeTests(unittest.TestCase):
         )
         preview = self.service.write_preview("DB_Auto.Step", 20)
         self.fake.areas[("DB", 12)][4:6] = b"\x00\x05"
-        with self.assertRaisesRegex(RuntimeError, "changed after preview"):
+        with self.assertRaisesRegex(Blocked, "changed after preview"):
             self.service.write_apply(preview["token"], "WRITE_S7_VALUE")
+        backend.assert_not_called()
+        self.assertEqual(self.fake.write_calls, [])
 
     def test_input_and_output_write_are_blocked(self):
         self.service.connect(

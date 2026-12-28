@@ -66,10 +66,16 @@ class DownloadUserManagementTests(unittest.TestCase):
 
     def setUp(self):
         manager = SimpleNamespace(plc_display_name="PLC", project=SimpleNamespace(Name="OfflineTest"))
+        # These cases isolate Siemens callback policies after an owner decision.
+        approval = patch("src.device_guard._backend", return_value=Mock(require_owner=Mock(return_value="lab")))
+        approval.start()
+        self.addCleanup(approval.stop)
         self.service = TiaOnlineService(manager)
         self.provider = Mock()
         self.service._download_provider = lambda: self.provider
         self.service._select_configuration = lambda *a, **kw: "test target"
+        self.service._configuration_snapshot = lambda config: {}
+        self.service.status = Mock(return_value={"online_state": "Offline"})
         self.events = []
         self.service._record_download_event = lambda stage, msg, data: self.events.append((stage, data))
         self.options = {self.RESET: 2, self.UPDATE: 1, self.KEEP: 0}
@@ -111,11 +117,94 @@ class DownloadUserManagementTests(unittest.TestCase):
         self.assertIsNone(callback["chosen"])
 
     def test_preview_describes_policy_without_downloading(self):
-        self.service._configuration_snapshot = lambda config: {}
-        self.service.status = lambda: {"online_state": "Offline"}
-        policy = self.service.download_preview()["user_management_policy"]
+        preview = self.service.download_preview()
+        self.assertIs(preview["can_apply"], True)
+        self.assertEqual(preview["blockers"], [])
+        policy = preview["user_management_policy"]
         self.assertEqual(policy, {"when_requested": self.KEEP, "on_failure": "abort"})
         self.provider.Download.assert_not_called()
+
+    def api_apply(self, scope="software_changes"):
+        from src.tia_api import TiaApiFacade
+        return TiaApiFacade(self.service).api_download_apply(
+            download_scope=scope, confirmation="DOWNLOAD_TO_PLC")
+
+    def test_actual_state_checked_at_preview_and_again_before_dispatch(self):
+        for state in ("Online", "Connecting", "NotReachable", "", None):
+            with self.subTest(state=state):
+                self.service.status.return_value = {"online_state": state}
+                preview = self.service.download_preview()
+                self.assertIs(preview["can_apply"], False)
+                self.assertEqual(preview["blockers"], ["PRECONDITION.PLC_NOT_OFFLINE"])
+                reply = self.api_apply()
+                self.assertFalse(reply["ok"])
+                self.assertEqual(reply["status"], "blocked")
+                self.assertEqual(reply["data"]["dispatch"], "not_dispatched")
+                self.assertEqual(reply["error"]["code"], preview["blockers"][0])
+                self.assertEqual(reply["error"]["outcome"], "no_side_effect")
+                self.assertNotIn("result", reply["data"])
+        self.service.status.side_effect = [{"online_state": "Offline"}, {"online_state": "Online"}]
+        self.assertTrue(self.service.download_preview()["can_apply"])
+        self.assertEqual(self.api_apply()["status"], "blocked")
+        self.provider.Download.assert_not_called()
+        self.assertEqual(self.events, [])
+
+    def test_missing_or_unverified_preflight_never_dispatches(self):
+        for changes in ({}, {"can_apply": 1}, {"can_apply": True, "blockers": ["stop"]}):
+            plan = {"online_state": "Offline", "blockers": [], **changes}
+            with patch.object(self.service, "_download_plan", return_value=(self.provider, "test target", plan)):
+                self.assertEqual(self.api_apply()["data"]["dispatch"], "not_dispatched")
+        self.service.status.side_effect = RuntimeError("Online status timed out")
+        reply = self.api_apply()
+        self.assertEqual(reply["error"]["code"], "DOWNLOAD.PREFLIGHT_FAILED")
+        self.assertEqual(reply["error"]["outcome"], "no_side_effect")
+        self.assertIn("timed out", reply["error"]["message"])
+        self.provider.Download.assert_not_called()
+
+    def test_native_rejection_after_dispatch_retains_diagnostics_and_review(self):
+        for text, code in (("The operation is not permitted in online mode.", "DOWNLOAD.PROVIDER_ONLINE"),
+                           ("busy", "DOWNLOAD.UNVERIFIED"), ("must be offline", "DOWNLOAD.UNVERIFIED")):
+            self.provider.Download.side_effect = RuntimeError(text)
+            reply = self.api_apply()
+            self.assertEqual(reply["data"]["dispatch"], "dispatched")
+            self.assertEqual(reply["error"]["code"], code)
+            self.assertEqual(reply["error"]["outcome"], "unknown")
+            self.assertEqual(reply["error"]["message"], text)
+            self.assertFalse(reply["error"]["retryable"])
+        self.assertEqual(self.provider.Download.call_count, 3)
+
+    def test_consistent_download_verifies_choice_without_expanding_selected_scope(self):
+        self.config_type.Name = "ConsistentBlocksDownload"
+        self.prop.PropertyType = {"ConsistentDownload": 0}
+        for scope, flags in (("software_changes", 4), ("software", 2)):
+            reply = self.api_apply(scope)
+            self.assertTrue(reply["ok"])
+            self.assertEqual(reply["data"]["dispatch"], "dispatched")
+            result = reply["data"]["result"]
+            self.assertEqual(result["scope"], scope)
+            self.assertEqual(result["callbacks"][0]["chosen"], "ConsistentDownload")
+            self.assertEqual(self.provider.Download.call_args.args[3], flags)
+            self.prop.SetValue.assert_called_with(self.config, 0, None)
+            self.prop.GetValue.assert_called_with(self.config, None)
+
+    def test_consistent_download_rejects_wrong_scope_unknown_prompt_or_unverified_choice(self):
+        self.config_type.Name = "ConsistentBlocksDownload"
+        self.prop.PropertyType = {"ConsistentDownload": 0}
+        for scope in ("hardware", "hardware_and_software", "hardware_and_software_changes"):
+            self.assertEqual(self.api_apply(scope)["error"]["code"], "DOWNLOAD.CALLBACK_BLOCKED")
+        self.config_type.Name = "OtherBlockDownload"
+        self.assertEqual(self.api_apply()["error"]["code"], "DOWNLOAD.CALLBACK_BLOCKED")
+        self.config_type.Name = "ConsistentBlocksDownload"
+        self.prop.PropertyType = {"Overwrite": 1}
+        self.assertEqual(self.api_apply()["error"]["code"], "DOWNLOAD.CALLBACK_BLOCKED")
+        self.prop.SetValue.assert_not_called()
+        self.prop.PropertyType = {"ConsistentDownload": 0, "Overwrite": 1}
+        self.prop.GetValue.return_value = 1
+        reply = self.api_apply()
+        self.assertEqual(reply["error"]["outcome"], "unknown")
+        self.assertEqual(reply["error"]["code"], "DOWNLOAD.CALLBACK_BLOCKED")
+        self.assertIn("readback mismatch", reply["error"]["message"])
+        self.prop.SetValue.assert_called_once_with(self.config, 0, None)
 
     def test_keep_zero_valued_selection_and_verify_it(self):
         callback = self.apply()["callbacks"][0]
@@ -195,9 +284,12 @@ class DownloadUserManagementTests(unittest.TestCase):
         self.apply()
         self.assertEqual([v.args[1] for v in self.prop.SetValue.call_args_list], [0,0])
         self.prop.SetValue.reset_mock()
-        self.service.download_apply(download_scope="software", confirmation="DOWNLOAD_TO_PLC",
-                                    stop_before=True, start_after=True)
-        self.assertEqual([v.args[1] for v in self.prop.SetValue.call_args_list], [1,2])
+        for stop, start in ((True, True), (True, False), (False, True)):
+            with self.assertRaisesRegex(RuntimeError, "separately"):
+                self.service.download_apply(download_scope="software", confirmation="DOWNLOAD_TO_PLC",
+                                            stop_before=stop, start_after=start)
+        self.prop.SetValue.assert_not_called()
+        self.provider.Download.assert_called_once()
 
     def test_unknown_callback_never_selects_generic_overwrite(self):
         self.config_type.Name = "UnknownPrompt"

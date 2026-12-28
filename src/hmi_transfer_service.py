@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from src.device_guard import Blocked, Operation, Unverified, digest
 import ipaddress
 import json
 import os
@@ -46,6 +47,7 @@ class HmiTransferService:
         self._tokens: Dict[str, Dict[str, Any]] = {}
         self._jobs: Dict[str, Dict[str, Any]] = {}
         self._lock = threading.RLock()
+        self._generation = secrets.token_hex(16)
 
     @staticmethod
     def _v18_bin() -> Path:
@@ -210,7 +212,11 @@ class HmiTransferService:
             raise RuntimeError(
                 f"Set confirmation='{self.CONFIRMATION}' to start transfer."
             )
-        pending = self._tokens.pop(str(transfer_token or ""), None)
+        with self._lock:
+            return self._apply_locked(transfer_token)
+
+    def _apply_locked(self, transfer_token):
+        pending = self._tokens.get(str(transfer_token or ""))
         if pending is None:
             raise RuntimeError("Unknown or already used HMI transfer token.")
         if time.time() > pending["expires"]:
@@ -230,10 +236,31 @@ class HmiTransferService:
             raise RuntimeError("HMI transfer helper changed after preview.")
         current = caps["context"]
         preview_context = pending["plan"]["context"]
-        for key in ("device_name", "software_name", "type_identifier", "tia_version"):
+        for key in ("device_name", "software_name", "type_identifier", "tia_version",
+                    "project_name", "project_path", "binding"):
             if str(current.get(key) or "") != str(preview_context.get(key) or ""):
                 raise RuntimeError(f"HMI transfer context changed after preview: {key}")
 
+        plan = pending["plan"]
+        target = dict(ip=plan["target_ip"], generation=self._generation,
+                      panel=current.get("device_name"), project=current.get("project_name"),
+                      binding=current.get("binding"))
+        params = dict(software_only=plan["software_only"], start_runtime_after=plan["start_runtime_after"],
+                      preserve_user_data=plan["preserve_user_data"], helper_sha256=plan["helper_sha256"],
+                      plan_sha256=digest(plan), token_hash=digest(transfer_token), expires_at=pending["expires"])
+        with Operation("superplc_hmi_transfer_apply", "transfer", target, params) as op:
+            self._tokens.pop(transfer_token)
+            if time.time() >= pending["expires"]:
+                op.mark("changed", dispatched=False)
+                raise Blocked("HMI transfer token expired.")
+            try:
+                result = self._launch_transfer(pending)
+            except Exception as exc:
+                raise Unverified("HMI launch unverified. Do not replay.") from exc
+            op.mark("accepted_unverified", job_id=result["job_id"])
+            return dict(result, owner_event=op.event)
+
+    def _launch_transfer(self, pending):
         job_id = secrets.token_hex(12)
         job_dir = self.jobs_dir / job_id
         job_dir.mkdir(parents=True, exist_ok=False)
@@ -328,19 +355,33 @@ class HmiTransferService:
             raise RuntimeError(
                 "Set confirmation='CANCEL_HMI_TRANSFER' to cancel transfer."
             )
+        with self._lock:
+            return self._cancel_locked(job_id)
+
+    def _cancel_locked(self, job_id):
         state = self._jobs.get(str(job_id or ""))
         if state is None:
             raise KeyError(f"Unknown active HMI transfer job_id: {job_id}")
         process = state["process"]
         if process.poll() is not None:
             return {"job_id": job_id, "canceled": False, "already_finished": True}
-        process.terminate()
-        try:
-            process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=5)
-        return {"job_id": job_id, "canceled": True, "return_code": process.returncode}
+        target = dict(ip=state["plan"]["target_ip"], job_id=job_id, started_at=state["started_at"],
+                      generation=self._generation, pid=process.pid)
+        with Operation("superplc_hmi_transfer_cancel", "cancel_transfer", target,
+                       dict(plan_sha256=digest(state["plan"]))) as op:
+            try:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+                if process.poll() is None:
+                    raise RuntimeError("Process did not finish.")
+            except Exception as exc:
+                raise Unverified("HMI helper termination unverified. Do not replay.") from exc
+            op.mark("verified", helper_exit=process.returncode)
+            return dict(job_id=job_id, canceled=True, return_code=process.returncode, owner_event=op.event)
 
     def close(self) -> None:
         for state in list(self._jobs.values()):
